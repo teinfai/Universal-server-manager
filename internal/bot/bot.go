@@ -1,0 +1,225 @@
+package bot
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/teinfai/Universal-server-manager/internal/config"
+	"github.com/teinfai/Universal-server-manager/internal/notify"
+)
+
+type Action func(ctx context.Context, command, argument string) (string, Confirm, error)
+
+type Confirm func(ctx context.Context, actor string) (string, error)
+
+type command struct {
+	name        string
+	label       string
+	description string
+	setting     bool
+}
+
+var commands = []command{
+	{"menu", "Menu", "Open the USM menu", false},
+	{"status", "Status", "Show the current GitLab and USM status", false},
+	{"check", "Check now", "Check for a GitLab update now", false},
+	{"upgrade", "Upgrade", "Review and confirm the next GitLab upgrade", false},
+	{"schedule", "Schedule", "View or change the maintenance schedule", true},
+	{"alerts", "Alerts", "View or change alert timing", true},
+	{"window", "Recommend a window", "Find quiet times for GitLab maintenance", false},
+}
+
+const confirmationTTL = 5 * time.Minute
+
+type button struct {
+	label string
+	id    string
+}
+
+type reply func(text string, rows [][]button) error
+
+type confirmation struct {
+	actor   string
+	expires time.Time
+	apply   Confirm
+}
+
+type controller struct {
+	action  Action
+	sender  notify.Sender
+	workers chan struct{}
+	mu      sync.Mutex
+	pending map[string]confirmation
+}
+
+func Run(ctx context.Context, c *config.Config, action Action) error {
+	b := &controller{
+		action:  action,
+		sender:  notify.FromConfig(c),
+		workers: make(chan struct{}, 4),
+		pending: make(map[string]confirmation),
+	}
+	switch c.Alerts.Provider {
+	case "", "none":
+		return nil
+	case "telegram":
+		return b.telegram(ctx, notify.Telegram{BotToken: c.Telegram.BotToken, ChatID: c.Telegram.ChatID})
+	case "discord":
+		return b.discord(ctx, notify.Discord{BotToken: c.Discord.BotToken, ChannelID: c.Discord.ChannelID})
+	default:
+		return fmt.Errorf("invalid bot provider")
+	}
+}
+
+func (b *controller) start(work func()) bool {
+	select {
+	case b.workers <- struct{}{}:
+		go func() {
+			defer func() { <-b.workers }()
+			work()
+		}()
+		return true
+	default:
+		return false
+	}
+}
+
+func findCommand(name string) (command, bool) {
+	for _, item := range commands {
+		if item.name == name {
+			return item, true
+		}
+	}
+	return command{}, false
+}
+
+func (b *controller) reply(send reply, text string, rows [][]button) {
+	if text == "" {
+		text = "Done."
+	}
+	if err := send(b.sender.Redact(text), rows); err != nil {
+		b.report(err)
+	}
+}
+
+func (b *controller) report(err error) {
+	fmt.Fprintln(os.Stderr, time.Now().Format(time.RFC3339), b.sender.Redact(err.Error()))
+}
+
+func (b *controller) prepare(ctx context.Context, actor, name, argument string, send reply) {
+	if ctx.Err() != nil {
+		return
+	}
+	item, ok := findCommand(name)
+	if !ok {
+		return
+	}
+	if name == "menu" {
+		var rows [][]button
+		for i, choice := range commands[1:] {
+			if i%2 == 0 {
+				rows = append(rows, nil)
+			}
+			last := len(rows) - 1
+			rows[last] = append(rows[last], button{choice.label, "usm:menu:" + choice.name})
+		}
+		b.reply(send, "GitLab maintenance", rows)
+		return
+	}
+	argument = strings.TrimSpace(argument)
+	if len(argument) > 200 {
+		b.reply(send, "Settings must be 200 characters or less.", nil)
+		return
+	}
+	if !item.setting && argument != "" {
+		b.reply(send, "This command does not take any arguments.", nil)
+		return
+	}
+	text, apply, err := b.action(ctx, name, argument)
+	if err != nil {
+		b.reply(send, err.Error(), nil)
+		return
+	}
+	if apply == nil {
+		b.reply(send, text, nil)
+		return
+	}
+	token, ok := b.saveConfirmation(actor, apply)
+	if !ok {
+		b.reply(send, "Too many confirmations are pending. Try again shortly.", nil)
+		return
+	}
+	rows := [][]button{{{"Confirm", "usm:confirm:" + token}, {"Cancel", "usm:cancel:" + token}}}
+	b.reply(send, text+"\n\nConfirmation expires in 5 minutes.", rows)
+}
+
+func (b *controller) saveConfirmation(actor string, apply Confirm) (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	for token, item := range b.pending {
+		if !now.Before(item.expires) {
+			delete(b.pending, token)
+		}
+	}
+	if len(b.pending) >= 100 {
+		return "", false
+	}
+	token := rand.Text()
+	b.pending[token] = confirmation{actor, now.Add(confirmationTTL), apply}
+	return token, true
+}
+
+func (b *controller) takeConfirmation(actor, token string) (Confirm, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	item, ok := b.pending[token]
+	if !ok || !time.Now().Before(item.expires) {
+		delete(b.pending, token)
+		return nil, "That confirmation has expired or was already used."
+	}
+	if item.actor != actor {
+		return nil, "Only the requester can confirm or cancel this action."
+	}
+	delete(b.pending, token)
+	return item.apply, ""
+}
+
+func (b *controller) button(ctx context.Context, actor, id string, send, finish reply) {
+	if ctx.Err() != nil {
+		return
+	}
+	data, ok := strings.CutPrefix(id, "usm:")
+	if !ok {
+		return
+	}
+	operation, value, ok := strings.Cut(data, ":")
+	if !ok {
+		return
+	}
+	switch operation {
+	case "menu":
+		b.prepare(ctx, actor, value, "", send)
+	case "confirm", "cancel":
+		apply, message := b.takeConfirmation(actor, value)
+		if apply == nil {
+			b.reply(send, message, nil)
+			return
+		}
+		if operation == "cancel" {
+			b.reply(send, "Cancelled.", nil)
+			return
+		}
+		b.reply(send, "Confirmed. USM is applying the action.", nil)
+		text, err := apply(ctx, actor)
+		if err != nil {
+			text = err.Error()
+		}
+		b.reply(finish, text, nil)
+	}
+}

@@ -2,7 +2,7 @@ package job
 
 import (
 	"context"
-	"encoding/json"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -18,11 +18,16 @@ import (
 )
 
 type Job struct {
-	config   *config.Config
-	state    *state.State
-	remote   *remote.Client
-	telegram notify.Telegram
-	log      *os.File
+	config  *config.Config
+	state   *state.State
+	remote  *remote.Client
+	sender  notify.Sender
+	log     *os.File
+	runID   string
+	alerts  chan string
+	sent    chan struct{}
+	cancel  context.CancelFunc
+	outcome string
 }
 
 type localError struct {
@@ -33,56 +38,67 @@ type localError struct {
 func (e *localError) Error() string { return e.kind + ": " + e.err.Error() }
 
 func New(c *config.Config) *Job {
-	j := &Job{config: c, telegram: notify.Telegram{BotToken: c.Telegram.BotToken, ChatID: c.Telegram.ChatID}}
+	j := &Job{config: c, sender: notify.FromConfig(c), runID: rand.Text()}
 	j.remote = &remote.Client{Config: c.SSH, Logf: j.logf}
 	return j
 }
 
 func (j *Job) now() time.Time { return time.Now().In(j.config.Location) }
 
-func (j *Job) night(t time.Time) (time.Time, error) {
-	start, err := time.Parse("15:04", j.config.Schedule.Start)
-	if err != nil {
-		return time.Time{}, &localError{"config", err}
-	}
-	night := time.Date(t.Year(), t.Month(), t.Day(), start.Hour(), start.Minute(), 0, 0, j.config.Location)
-	if night.After(t) {
-		night = night.AddDate(0, 0, -1)
-	}
-	return night, nil
-}
-
-func (j *Job) redact(text string) string {
-	for _, secret := range []string{j.config.Telegram.BotToken} {
-		if secret != "" {
-			text = strings.ReplaceAll(text, secret, "[redacted]")
-		}
-	}
-	return text
-}
-
 func (j *Job) logf(text string) {
 	if j.log == nil {
 		return
 	}
-	for _, line := range strings.Split(strings.TrimSuffix(j.redact(text), "\n"), "\n") {
-		if _, err := fmt.Fprintf(j.log, "%s %s\n", j.now().Format(time.RFC3339), line); err != nil {
+	for _, line := range strings.Split(strings.TrimSuffix(j.sender.Redact(text), "\n"), "\n") {
+		if _, err := fmt.Fprintf(j.log, "%s run=%s %s\n", j.now().Format(time.RFC3339), j.runID, line); err != nil {
 			fmt.Fprintln(os.Stderr, "night log write:", err)
 		}
 	}
 }
 
-func (j *Job) say(text string) error {
+func (j *Job) progress(text string) {
 	j.logf(text)
-	err := j.telegram.Send(text)
-	if err != nil {
-		j.logf("Telegram send: " + err.Error())
+	j.alert(text)
+}
+
+func (j *Job) alert(text string) {
+	if j.config.Alerts.Provider == "none" || j.config.Alerts.Provider == "" {
+		return
 	}
-	return err
+	if j.alerts == nil {
+		var ctx context.Context
+		ctx, j.cancel = context.WithCancel(context.Background())
+		j.alerts = make(chan string, 8)
+		j.sent = make(chan struct{})
+		go func() {
+			defer close(j.sent)
+			for message := range j.alerts {
+				if ctx.Err() != nil {
+					j.logf(fmt.Sprintf("Alert delivery skipped: %d queued messages remain after shutdown", 1+len(j.alerts)))
+					return
+				}
+				request, cancel := context.WithTimeout(ctx, 3*time.Second)
+				err := j.sender.Send(request, message)
+				cancel()
+				if err != nil {
+					j.logf("Alert delivery failed: " + err.Error())
+				}
+			}
+		}()
+	}
+	select {
+	case j.alerts <- j.sender.Redact(j.config.ServerName + ": " + text):
+	default:
+		j.logf("Alert delivery skipped: queue full")
+	}
 }
 
 func (j *Job) openLog() error {
-	file, err := os.OpenFile(filepath.Join(j.config.LogDir, j.now().Format("2006-01-02")+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if j.log != nil {
+		return nil
+	}
+	name := j.now().Format("2006-01-02T150405") + "-" + j.runID + ".log"
+	file, err := os.OpenFile(filepath.Join(j.config.LogDir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_EXCL, 0600)
 	if err != nil {
 		return &localError{"log file", err}
 	}
@@ -92,6 +108,18 @@ func (j *Job) openLog() error {
 
 func (j *Job) Close() {
 	j.remote.Close()
+	if j.alerts != nil {
+		close(j.alerts)
+		timer := time.NewTimer(3 * time.Second)
+		select {
+		case <-j.sent:
+		case <-timer.C:
+			j.cancel()
+			<-j.sent
+		}
+		timer.Stop()
+		j.cancel()
+	}
 	if j.log != nil {
 		if err := j.log.Close(); err != nil {
 			fmt.Fprintln(os.Stderr, "night log close:", err)
@@ -104,9 +132,9 @@ func (j *Job) local(err error) int {
 	if !errors.As(err, &failure) {
 		failure = &localError{"state file", err}
 	}
-	fmt.Fprintln(os.Stderr, j.redact(failure.Error()))
+	fmt.Fprintln(os.Stderr, j.sender.Redact(failure.Error()))
 	j.logf(failure.Error())
-	j.say("usm local error: " + failure.kind + ". Check the USM log.")
+	j.alert("USM local error: " + failure.kind + ". Check the USM log.")
 	return 1
 }
 
@@ -117,18 +145,36 @@ func (j *Job) save() error {
 	return nil
 }
 
-func (j *Job) saveActive(id string) error { j.state.ActiveStep = id; return j.save() }
+func (j *Job) saveActive(id string) error {
+	j.state.ActiveStep = id
+	if err := j.save(); err != nil {
+		return err
+	}
+	if id != "" {
+		j.logf("Remote step: " + id)
+	}
+	return nil
+}
 
 func (j *Job) end(result, detail, message string) int {
-	j.state.LastRun = state.Run{Time: j.now().Format(time.RFC3339), Result: result, Detail: j.redact(detail)}
+	j.outcome = message
+	j.state.LastRun = state.Run{Time: j.now().Format(time.RFC3339), Result: result, Detail: j.sender.Redact(detail), ID: j.runID}
 	if err := j.save(); err != nil {
+		j.outcome = "Could not save the operation outcome. See the local log."
 		return j.local(err)
 	}
 	if message != "" {
-		j.say(message)
+		if result == "done" || result == "failed" {
+			j.progress(message)
+		} else {
+			j.logf(message)
+		}
 	}
 	if result == "failed" {
 		return 1
+	}
+	if result == "skipped" || result == "deferred" {
+		return 2
 	}
 	return 0
 }
@@ -137,17 +183,11 @@ func (j *Job) skip(reason string, err error) int {
 	if err != nil {
 		j.logf(err.Error())
 	}
-	return j.end("skipped", reason, "Skipped: "+reason+". Try tomorrow.")
+	return j.end("skipped", reason, "Skipped: "+reason+".")
 }
 
-func (j *Job) connect(writeScript bool) error {
-	if err := j.remote.Connect(context.Background()); err != nil {
-		return err
-	}
-	if writeScript {
-		return j.remote.WriteScript(context.Background())
-	}
-	return nil
+func (j *Job) connect() error {
+	return j.remote.Connect(context.Background())
 }
 
 func (j *Job) fail(action string, cause error) int {
@@ -195,6 +235,7 @@ func (j *Job) undo(action string, cause error) int {
 		message := "Failed at " + action + ". Did not go back: the update may still be running.\nBackup " + backupHHMM + " is safe. Check by hand."
 		return j.end("failed", "restore: "+checkErr.Error(), message)
 	}
+	j.state.UpgradePhase = ""
 	if action == "Install" {
 		_, version, err := gitlab.Package(j.remote)
 		if err == nil && version.Full == j.state.LastBackup.Version && j.health() == nil {
@@ -202,7 +243,7 @@ func (j *Job) undo(action string, cause error) int {
 			return j.end("failed", message, message)
 		}
 	}
-	j.say("Failed at " + action + ". Going back to " + base + ".")
+	j.progress("Failed at " + action + ". Going back to " + base + ".")
 	_, restoreErr := j.restoreBackup()
 	message := "Went back to " + base + ". GitLab OK.\nUpdates stopped. When checked: usm resume"
 	detail := message
@@ -218,95 +259,7 @@ func (j *Job) undo(action string, cause error) int {
 	return j.end("failed", detail, message)
 }
 
-func (j *Job) Run(now bool) int {
-	if err := j.openLog(); err != nil {
-		return j.local(err)
-	}
-	lock, err := state.Lock(j.config.StateDir)
-	if errors.Is(err, state.ErrLocked) {
-		return 0
-	}
-	if err != nil {
-		return j.local(&localError{"lock", err})
-	}
-	defer lock.Close()
-	j.state, err = state.Load(j.config.StateDir)
-	if err != nil {
-		return j.local(&localError{"state file", err})
-	}
-	if j.state.Stopped {
-		j.say("Still stopped after a failure. Run usm resume when fixed.")
-		return 0
-	}
-	if !now {
-		current := j.now()
-		start, err := j.night(current)
-		if err != nil {
-			return j.local(err)
-		}
-		if j.state.LastInstallDate == start.Format("2006-01-02") {
-			return j.end("nothing", "", "")
-		}
-		if current.Sub(start) > 2*time.Hour+30*time.Minute {
-			return j.skip("too late tonight", nil)
-		}
-	}
-	if err := j.connect(true); err != nil {
-		return j.skip("no SSH or sudo", err)
-	}
-	if j.state.ActiveStep != "" {
-		pollCtx, pollCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		output, err := j.remote.Poll(pollCtx, j.state.ActiveStep)
-		pollCancel()
-		if err != nil {
-			return j.skip("cannot read the last step on GitLab", err)
-		}
-		if output == "running" {
-			return j.skip("a step is still running on GitLab", nil)
-		}
-		if !remote.Terminal(output) {
-			return j.skip("cannot read the last step on GitLab", errors.New("unexpected step status"))
-		}
-		if err := j.saveActive(""); err != nil {
-			return j.local(err)
-		}
-	}
-	if err := gitlab.Sudo(j.remote); err != nil {
-		return j.skip("no SSH or sudo", err)
-	}
-	pkg, current, err := gitlab.Package(j.remote)
-	if err != nil {
-		return j.skip("GitLab package not found", err)
-	}
-	if err := gitlab.Services(j.remote); err != nil {
-		return j.skip("GitLab not running", err)
-	}
-	if err := gitlab.Ready(j.remote, j.config.GitLab.URL); err != nil {
-		return j.skip("GitLab not answering", err)
-	}
-	if err := gitlab.Background(j.remote); err != nil {
-		return j.skip("GitLab still busy", err)
-	}
-	versions, err := gitlab.Versions(j.remote, pkg, current)
-	if err != nil {
-		return j.skip("package list unreadable", err)
-	}
-	stops, err := gitlab.Stops()
-	if err != nil {
-		return j.skip("upgrade path list not reachable", err)
-	}
-	path, err := gitlab.Path(current, versions, stops)
-	if err != nil {
-		return j.skip(err.Error(), err)
-	}
-	if len(path) == 0 {
-		night, err := j.night(j.now())
-		if err != nil {
-			return j.local(err)
-		}
-		next := night.AddDate(0, 0, 1)
-		return j.end("nothing", "", j.config.ServerName+": checked, no new version. GitLab is still "+current.Base+". Next check: "+next.Format("Mon 2 Jan 2006, 15:04")+" ("+j.config.Schedule.Timezone+").")
-	}
+func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline time.Time) int {
 	if err := gitlab.Disk(j.remote, j.config.GitLab.BackupDir); err != nil {
 		var low *gitlab.LowDisk
 		if errors.As(err, &low) {
@@ -314,52 +267,70 @@ func (j *Job) Run(now bool) int {
 		}
 		return j.skip("cannot read disk space", err)
 	}
-	next := path[0]
-	start := j.config.ServerName + ": " + current.Base + " → " + next.Base
-	if len(path) > 1 {
-		start += fmt.Sprintf(" (then %d more)", len(path)-1)
+	if !deadline.IsZero() && !j.now().Before(deadline) {
+		return j.skip("maintenance window closed during disk checks", nil)
 	}
-	if err := j.say(start); err != nil {
-		return j.end("skipped", "telegram unreachable", "")
-	}
-	j.state.LastBackup = state.Backup{}
+	j.progress(current.Full + " → " + next.Full)
+	j.state.UpgradePhase = "backup"
 	if err := j.save(); err != nil {
 		return j.local(err)
 	}
 	deleted, err := j.prune()
 	if err != nil {
+		var local *localError
+		if errors.As(err, &local) {
+			return j.local(err)
+		}
+		j.state.UpgradePhase = ""
 		return j.skip("cannot remove the old backup", err)
 	}
+	if j.state.LastBackup.Name != "" {
+		j.state.LastBackup = state.Backup{}
+		if err := j.save(); err != nil {
+			return j.local(err)
+		}
+	}
 	if deleted > 0 {
-		j.say("Old backup deleted")
+		j.progress("Old backup deleted")
 	}
 	if err := j.backup(pkg, current); err != nil {
+		j.state.UpgradePhase = ""
 		return j.fail("Backup", err)
 	}
-	night, err := j.night(j.now())
-	if err != nil {
-		return j.local(err)
+	if !deadline.IsZero() {
+		if conflict := j.activityConflict(); conflict != "" {
+			j.state.UpgradePhase = ""
+			return j.skip(conflict+" after backup", nil)
+		}
+		if !j.now().Before(deadline) {
+			j.state.UpgradePhase = ""
+			return j.skip("maintenance window closed before installation", nil)
+		}
 	}
-	j.state.LastInstallDate = night.Format("2006-01-02")
+	j.state.UpgradePhase = "install"
+	j.state.LastInstallDate = window.Format("2006-01-02")
 	if err := j.save(); err != nil {
 		return j.local(err)
 	}
-	j.say("Installing " + next.Base)
+	j.progress("Installing " + next.Full)
 	if err := j.remote.Step("install", []string{pkg, next.Full}, j.config.Location, j.saveActive); err != nil {
 		return j.undo("Install", err)
 	}
 	if err := gitlab.Installed(j.remote, pkg, next); err != nil {
 		return j.undo("Install", err)
 	}
-	j.say("Installed")
+	j.progress("Installed")
 	if err := j.health(); err != nil {
 		return j.undo("Check", err)
 	}
-	if _, err := j.remote.Exec(context.Background(), "sudo gitlab-rake gitlab:check SANITIZE=true"); err != nil {
+	if _, err := j.remote.Privileged(context.Background(), "gitlab-check"); err != nil {
 		j.logf("gitlab:check: " + err.Error())
 	}
-	j.say("GitLab OK")
-	return j.end("done", "", "Done. Now "+next.Base)
+	j.progress("GitLab OK")
+	j.state.UpgradePhase = ""
+	j.state.LastCheck = state.Check{}
+	j.state.RetryAt = time.Time{}
+	return j.end("done", "installed "+next.Full, "Done. Now "+next.Full)
 }
 
 func (j *Job) health() error {
@@ -381,7 +352,7 @@ func (j *Job) health() error {
 }
 
 func (j *Job) backup(pkg string, current gitlab.Version) error {
-	j.say("Backup started")
+	j.progress("Backup started")
 	name := "usm-" + j.now().Format("20060102-150405") + "-" + current.Base
 	dir := j.config.GitLab.BackupDir
 	if err := config.Validate("backup name", name); err != nil {
@@ -393,10 +364,10 @@ func (j *Job) backup(pkg string, current gitlab.Version) error {
 	if err := j.remote.Step("backup", []string{name, dir}, j.config.Location, j.saveActive); err != nil {
 		return err
 	}
-	if _, err := j.remote.Exec(context.Background(), "sudo test -s "+dir+"/"+name+"/backup_information.yml"); err != nil {
+	if _, err := j.remote.Privileged(context.Background(), "backup-metadata", dir, name); err != nil {
 		return err
 	}
-	output, err := j.remote.Exec(context.Background(), "sudo ls -1 "+dir+"/"+name+"-etc")
+	output, err := j.remote.Privileged(context.Background(), "backup-config-list", dir, name)
 	if err != nil {
 		return err
 	}
@@ -416,11 +387,14 @@ func (j *Job) backup(pkg string, current gitlab.Version) error {
 	if err := config.Validate("etc tar", etcTar); err != nil {
 		return err
 	}
+	if err := gitlab.Installed(j.remote, pkg, current); err != nil {
+		return fmt.Errorf("installed package changed during backup: %w", err)
+	}
 	j.state.LastBackup = state.Backup{Name: name, EtcTar: etcTar, Package: pkg, Version: current.Full, Time: j.now().Format(time.RFC3339)}
 	if err := j.save(); err != nil {
 		return err
 	}
-	j.say("Backup done")
+	j.progress("Backup done")
 	return nil
 }
 
@@ -431,8 +405,15 @@ func (j *Job) prune() (int, error) {
 		return 0, err
 	}
 	for _, entry := range entries {
-		if _, err := j.remote.Exec(context.Background(), "sudo rm -rf "+dir+"/"+entry); err != nil {
+		if _, err := j.remote.Privileged(context.Background(), "backup-remove", dir, entry); err != nil {
 			return 0, err
+		}
+		name := j.state.LastBackup.Name
+		if name != "" && (entry == name || entry == name+"-etc" || entry == name+"_gitlab_backup.tar") {
+			j.state.LastBackup = state.Backup{}
+			if err := j.save(); err != nil {
+				return 0, err
+			}
 		}
 	}
 	return len(entries), nil
@@ -520,7 +501,7 @@ func (j *Job) Restore(yes bool) int {
 		return 2
 	}
 	failed := func(err error) int { return j.fail("Restore", err) }
-	if err := j.connect(true); err != nil {
+	if err := j.connect(); err != nil {
 		return failed(err)
 	}
 	if err := j.restoreCheck(); err != nil {
@@ -532,70 +513,54 @@ func (j *Job) Restore(yes bool) int {
 		fmt.Printf("Cannot read the last step on GitLab: %s.\n", j.state.ActiveStep)
 		return 2
 	}
-	j.say("Restore started")
+	j.state.UpgradePhase = "restore"
+	if err := j.save(); err != nil {
+		return j.local(err)
+	}
+	j.progress("Restore started")
 	version, err := j.restoreBackup()
 	if err != nil {
 		return failed(err)
 	}
-	return j.end("done", "restore", "Restore done. Now "+version.Base)
+	j.state.UpgradePhase = ""
+	j.state.LastCheck = state.Check{}
+	j.state.RetryAt = time.Time{}
+	return j.end("done", "restored "+version.Full, "Restore done. Now "+version.Full)
 }
 
 func (j *Job) Status() int {
-	localState, err := state.Load(j.config.StateDir)
+	view, err := j.StatusText()
 	if err != nil {
-		fmt.Println(j.redact(err.Error()))
+		fmt.Fprintln(os.Stderr, j.sender.Redact(err.Error()))
+		return 1
+	}
+	fmt.Println(view)
+	lock, err := j.begin()
+	if errors.Is(err, state.ErrLocked) {
+		fmt.Println("A USM operation is in progress.")
 		return 0
 	}
-	view := struct {
-		Stopped    bool         `json:"stopped"`
-		StopReason string       `json:"stop_reason"`
-		LastBackup state.Backup `json:"last_backup"`
-		LastRun    state.Run    `json:"last_run"`
-	}{localState.Stopped, localState.StopReason, localState.LastBackup, localState.LastRun}
-	encoded, err := json.MarshalIndent(view, "", "  ")
 	if err != nil {
-		fmt.Println(err)
-		return 0
+		fmt.Fprintln(os.Stderr, j.sender.Redact(err.Error()))
+		return 1
 	}
-	fmt.Println(string(encoded))
+	defer lock.Close()
 	if err := j.openLog(); err != nil {
-		fmt.Println(j.redact(err.Error()))
-		return 0
+		return j.local(err)
 	}
-	if err := j.connect(false); err != nil {
-		fmt.Println(j.redact(err.Error()))
-		return 0
-	}
-	if err := gitlab.Sudo(j.remote); err != nil {
-		fmt.Println(j.redact(err.Error()))
-		return 0
-	}
-	pkg, current, err := gitlab.Package(j.remote)
+	p, err := j.checkPlan()
 	if err != nil {
-		fmt.Println(j.redact(err.Error()))
-		return 0
+		fmt.Fprintln(os.Stderr, j.sender.Redact(err.Error()))
+		return 1
 	}
-	versions, err := gitlab.Versions(j.remote, pkg, current)
-	if err != nil {
-		fmt.Println(j.redact(err.Error()))
-		return 0
+	fmt.Println(p.Plan.String())
+	if len(p.path) > 1 {
+		names := make([]string, 0, len(p.path))
+		for _, version := range p.path {
+			names = append(names, version.Full)
+		}
+		fmt.Println("Path:", strings.Join(names, " → "))
 	}
-	stops, err := gitlab.Stops()
-	if err != nil {
-		fmt.Println(j.redact(err.Error()))
-		return 0
-	}
-	path, err := gitlab.Path(current, versions, stops)
-	if err != nil {
-		fmt.Println(j.redact(err.Error()))
-		return 0
-	}
-	fmt.Println("Installed:", current.Full)
-	names := make([]string, 0, len(path))
-	for _, version := range path {
-		names = append(names, version.Full)
-	}
-	fmt.Println("Path:", strings.Join(names, " → "))
 	return 0
 }
 
@@ -615,10 +580,21 @@ func (j *Job) Resume() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if j.state.ActiveStep != "" {
+		if err := j.connect(); err != nil {
+			fmt.Fprintln(os.Stderr, "Cannot check the last remote step.")
+			return 2
+		}
+		if err := j.restoreCheck(); err != nil {
+			fmt.Fprintln(os.Stderr, j.sender.Redact(err.Error()))
+			return 2
+		}
+	}
 	j.state.Stopped = false
 	j.state.StopReason = ""
+	j.state.UpgradePhase = ""
 	if err := j.save(); err != nil {
-		fmt.Fprintln(os.Stderr, j.redact(err.Error()))
+		fmt.Fprintln(os.Stderr, j.sender.Redact(err.Error()))
 		return 1
 	}
 	fmt.Println("Resumed.")
@@ -627,24 +603,30 @@ func (j *Job) Resume() int {
 
 func (j *Job) Test() int {
 	if err := j.openLog(); err != nil {
-		fmt.Println("FAIL log file:", j.redact(err.Error()))
+		fmt.Println("FAIL log file:", j.sender.Redact(err.Error()))
 		return j.local(err)
 	}
 	failed := false
 	report := func(item string, err error) {
 		if err != nil {
 			failed = true
-			fmt.Printf("FAIL %s: %s\n", item, j.redact(err.Error()))
+			fmt.Printf("FAIL %s: %s\n", item, j.sender.Redact(err.Error()))
 			j.logf(item + ": " + err.Error())
 		} else {
 			fmt.Println("OK", item)
 		}
 	}
-	err := j.connect(false)
+	err := j.connect()
 	if err == nil {
 		err = gitlab.Sudo(j.remote)
 	}
 	report("SSH and sudo", err)
+	platform, platformErr := j.osQuery("platform", 30*time.Second)
+	if platformErr != nil {
+		report("GitLab host platform", platformErr)
+	} else {
+		fmt.Println("OK GitLab host platform:", platform)
+	}
 	_, _, packageErr := gitlab.Package(j.remote)
 	report("Package", packageErr)
 	report("Services", gitlab.Services(j.remote))
@@ -652,7 +634,17 @@ func (j *Job) Test() int {
 	report("GitLab ready", gitlab.Ready(j.remote, j.config.GitLab.URL))
 	_, err = gitlab.Stops()
 	report("Stops file", err)
-	report("Telegram", j.say("usm test message"))
+	if j.config.Alerts.Provider != "none" && j.config.Alerts.Provider != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := j.sender.Send(ctx, j.config.ServerName+": USM test message")
+		cancel()
+		if err != nil {
+			fmt.Println("WARN alert delivery:", j.sender.Redact(err.Error()))
+			j.logf("Alert test failed: " + err.Error())
+		} else {
+			fmt.Println("OK Alert delivery")
+		}
+	}
 	if failed {
 		return 1
 	}

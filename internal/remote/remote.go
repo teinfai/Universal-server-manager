@@ -3,7 +3,6 @@ package remote
 import (
 	"context"
 	"crypto/rand"
-	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -18,9 +17,6 @@ import (
 	"golang.org/x/crypto/ssh/knownhosts"
 )
 
-//go:embed usm-step.sh
-var script string
-
 type Result struct {
 	Stdout string
 	Stderr string
@@ -28,6 +24,10 @@ type Result struct {
 }
 
 type TransportError struct{ Err error }
+
+type StepExit struct{ ID, Code string }
+
+func (e *StepExit) Error() string { return fmt.Sprintf("step %s exited %s", e.ID, e.Code) }
 
 func (e *TransportError) Error() string { return e.Err.Error() }
 func (e *TransportError) Unwrap() error { return e.Err }
@@ -99,12 +99,8 @@ func (c *Client) Run(ctx context.Context, command string, input io.Reader) (resu
 	}
 	result.Exit = -1
 	defer func() {
-		c.Logf("SSH command: " + command)
-		c.Logf(fmt.Sprintf("SSH exit: %d", result.Exit))
-		c.Logf("SSH stdout: " + result.Stdout)
-		c.Logf("SSH stderr: " + result.Stderr)
 		if err != nil {
-			c.Logf("SSH error: " + err.Error())
+			c.Logf(fmt.Sprintf("SSH command failed (exit %d): %s", result.Exit, err))
 		}
 	}()
 	if c.client == nil {
@@ -144,19 +140,24 @@ func (c *Client) Exec(ctx context.Context, command string) (string, error) {
 	return r.Stdout, err
 }
 
-func (c *Client) WriteScript(ctx context.Context) error {
-	if _, err := c.Run(ctx, "sudo tee /usr/local/sbin/usm-step.sh >/dev/null", strings.NewReader(script)); err != nil {
-		return err
+func (c *Client) Privileged(ctx context.Context, action string, args ...string) (string, error) {
+	result, err := c.privileged(ctx, action, args...)
+	return result.Stdout, err
+}
+
+func (c *Client) privileged(ctx context.Context, action string, args ...string) (Result, error) {
+	command := "sudo -n -- /usr/local/sbin/usm-step.sh"
+	for _, arg := range append([]string{action}, args...) {
+		command += " '" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
 	}
-	_, err := c.Exec(ctx, "sudo chmod 0755 /usr/local/sbin/usm-step.sh")
-	return err
+	return c.Run(ctx, command, nil)
 }
 
 func (c *Client) Poll(ctx context.Context, id string) (string, error) {
 	if err := config.Validate("step id", id); err != nil {
 		return "", err
 	}
-	output, err := c.Exec(ctx, fmt.Sprintf("sudo sh -c 'if [ -f /var/lib/usm/%s.status ]; then cat /var/lib/usm/%s.status; elif systemctl is-active --quiet usm-%s; then echo running; else echo gone; fi'", id, id, id))
+	output, err := c.Privileged(ctx, "poll", id)
 	return strings.TrimSpace(output), err
 }
 
@@ -169,9 +170,10 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 		return err
 	}
 	kinds := map[string][]string{
-		"backup":  {"backup name", "backup dir"},
-		"install": {"package", "version"},
-		"restore": {"package", "version", "backup name", "backup dir", "etc tar"},
+		"backup":   {"backup name", "backup dir"},
+		"install":  {"package", "version"},
+		"restore":  {"package", "version", "backup name", "backup dir", "etc tar"},
+		"os-patch": {"deadline"},
 	}[action]
 	if len(args) != len(kinds) {
 		return errors.New("invalid step argument count")
@@ -192,7 +194,7 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 			return err
 		}
 		checkCtx, checkCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		r, err := c.Run(checkCtx, fmt.Sprintf("sudo sh -c 'test ! -e /var/lib/usm/%s.status && test ! -e /var/log/usm/%s.log'", id, id), nil)
+		r, err := c.privileged(checkCtx, "step-available", id)
 		checkCancel()
 		if err == nil {
 			break
@@ -209,26 +211,19 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
 	defer cancel()
-	finish := func(err error) error {
-		logCtx, logCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer logCancel()
-		if _, logErr := c.Exec(logCtx, "sudo cat /var/log/usm/"+id+".log"); logErr != nil {
-			c.Logf("remote step log: " + logErr.Error())
-		}
-		return err
-	}
-	r, err := c.Run(ctx, "sudo systemd-run --unit=usm-"+id+" --collect /usr/local/sbin/usm-step.sh "+id+" "+action+" "+strings.Join(args, " "), nil)
+	c.Logf("Remote step " + id)
+	r, err := c.privileged(ctx, "start", append([]string{id, action}, args...)...)
 	if err != nil {
 		if r.Exit >= 0 {
 			if saveErr := saveActive(""); saveErr != nil {
 				return saveErr
 			}
 		}
-		return finish(err)
+		return err
 	}
 	for {
 		if err := wait(ctx, 10*time.Second); err != nil {
-			return finish(errors.New("step exceeded six-hour deadline"))
+			return errors.New("step exceeded six-hour deadline")
 		}
 		pollCtx, pollCancel := context.WithTimeout(ctx, 30*time.Second)
 		output, err := c.Poll(pollCtx, id)
@@ -237,7 +232,7 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 		if errors.As(err, &transport) {
 			for {
 				if err := wait(ctx, 30*time.Second); err != nil {
-					return finish(errors.New("step exceeded six-hour deadline"))
+					return errors.New("step exceeded six-hour deadline")
 				}
 				if err := c.Connect(ctx); err == nil {
 					break
@@ -248,22 +243,22 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 			continue
 		}
 		if err != nil {
-			return finish(err)
+			return err
 		}
 		if Terminal(output) {
 			if err := saveActive(""); err != nil {
 				return err
 			}
 			if output == "gone" {
-				return finish(errors.New("step ended without a result"))
+				return errors.New("step ended without a result")
 			}
 			if strings.TrimLeft(output, "0") == "" {
-				return finish(nil)
+				return nil
 			}
-			return finish(fmt.Errorf("step exited %s", output))
+			return &StepExit{ID: id, Code: output}
 		}
 		if output != "running" {
-			return finish(errors.New("unexpected step status"))
+			return errors.New("unexpected step status")
 		}
 	}
 }

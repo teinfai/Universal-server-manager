@@ -103,13 +103,8 @@ func Path(current Version, versions []Version, stops []Stop) ([]Version, error) 
 	ordered := append([]Stop(nil), stops...)
 	sort.SliceStable(ordered, func(i, j int) bool { return comparePair(ordered[i], ordered[j]) < 0 })
 	var path []Version
-	for _, stop := range ordered {
-		if stop == pair(current) {
-			if version, ok := largest(stop); ok && version.Numbers[2] > current.Numbers[2] {
-				path = append(path, version)
-			}
-			break
-		}
+	if version, ok := largest(pair(current)); ok {
+		path = append(path, version)
 	}
 	for _, stop := range ordered {
 		if comparePair(stop, pair(current)) <= 0 || comparePair(stop, pair(target)) >= 0 {
@@ -128,7 +123,7 @@ func Path(current Version, versions []Version, stops []Stop) ([]Version, error) 
 }
 
 func Sudo(r *remote.Client) error {
-	_, err := r.Exec(context.Background(), "sudo -n true")
+	_, err := r.Privileged(context.Background(), "check")
 	return err
 }
 
@@ -190,7 +185,7 @@ func Installed(r *remote.Client, pkg string, version Version) error {
 }
 
 func Services(r *remote.Client) error {
-	output, err := r.Exec(context.Background(), "sudo gitlab-ctl status")
+	output, err := r.Privileged(context.Background(), "services")
 	if err != nil {
 		return err
 	}
@@ -211,7 +206,7 @@ func Services(r *remote.Client) error {
 }
 
 func Background(r *remote.Client) error {
-	output, err := r.Exec(context.Background(), `sudo gitlab-psql -t -A -c "SELECT count(*) FROM batched_background_migrations WHERE status NOT IN (3, 6);"`)
+	output, err := r.Privileged(context.Background(), "migrations")
 	if err != nil {
 		return err
 	}
@@ -262,7 +257,7 @@ func Versions(r *remote.Client, pkg string, current Version) ([]Version, error) 
 	if err := config.Validate("package", pkg); err != nil {
 		return nil, err
 	}
-	if _, err := r.Exec(context.Background(), "sudo apt-get update -qq"); err != nil {
+	if _, err := r.Privileged(context.Background(), "apt-refresh"); err != nil {
 		return nil, err
 	}
 	output, err := r.Exec(context.Background(), "apt-cache madison "+pkg)
@@ -362,13 +357,11 @@ func byteCount(text string) (*big.Int, error) {
 	return number, nil
 }
 
-var usmBackupPart = regexp.MustCompile(`^(backup_information\.yml|db|repositories|[a-z_]+\.tar\.gz)$`)
-
 func USMBackupEntries(r *remote.Client, dir string) ([]string, error) {
 	if err := config.Validate("backup dir", dir); err != nil {
 		return nil, err
 	}
-	output, err := r.Exec(context.Background(), "sudo ls -1 "+dir)
+	output, err := r.Privileged(context.Background(), "backup-list", dir)
 	if err != nil {
 		return nil, err
 	}
@@ -383,8 +376,6 @@ func USMBackupEntries(r *remote.Client, dir string) ([]string, error) {
 			if config.Validate("backup name", strings.TrimSuffix(entry, "-etc")) == nil {
 				entries = append(entries, entry)
 			}
-		case usmBackupPart.MatchString(entry):
-			entries = append(entries, entry)
 		case config.Validate("backup name", entry) == nil:
 			entries = append(entries, entry)
 		}
@@ -396,7 +387,7 @@ func Disk(r *remote.Client, dir string) error {
 	if err := config.Validate("backup dir", dir); err != nil {
 		return err
 	}
-	output, err := r.Exec(context.Background(), "sudo df -B1 --output=avail "+dir)
+	output, err := r.Privileged(context.Background(), "backup-free", dir)
 	if err != nil {
 		return err
 	}
@@ -410,22 +401,19 @@ func Disk(r *remote.Client, dir string) error {
 	if err != nil {
 		return err
 	}
-	size := func(path string) (*big.Int, error) {
-		if err := config.Validate("backup dir", path); err != nil {
-			return nil, err
-		}
-		output, err := r.Exec(context.Background(), "sudo du -sb "+path)
+	size := func(entry string) (*big.Int, error) {
+		output, err := r.Privileged(context.Background(), "backup-size", dir, entry)
 		if err != nil {
 			return nil, err
 		}
 		return byteCount(strings.SplitN(strings.SplitN(output, "\n", 2)[0], "\t", 2)[0])
 	}
-	used, err := size("/var/opt/gitlab")
+	used, err := size("data")
 	if err != nil {
 		return err
 	}
 	if strings.HasPrefix(dir, "/var/opt/gitlab/") {
-		backups, err := size(dir)
+		backups, err := size("backup")
 		if err != nil {
 			return err
 		}
@@ -440,7 +428,7 @@ func Disk(r *remote.Client, dir string) error {
 	}
 	reclaim := new(big.Int)
 	for _, entry := range entries {
-		entrySize, err := size(dir + "/" + entry)
+		entrySize, err := size(entry)
 		if err != nil {
 			return err
 		}

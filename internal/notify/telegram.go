@@ -1,14 +1,12 @@
 package notify
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"strings"
-	"time"
 )
 
 type Telegram struct {
@@ -16,29 +14,48 @@ type Telegram struct {
 	ChatID   string
 }
 
-func (t Telegram) Send(text string) error {
-	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.PostForm("https://api.telegram.org/bot"+t.BotToken+"/sendMessage", url.Values{"chat_id": {t.ChatID}, "text": {text}})
-	if err != nil {
-		return errors.New(strings.ReplaceAll(err.Error(), t.BotToken, "[redacted]"))
+func (t Telegram) Call(ctx context.Context, method string, input, output any) error {
+	if input == nil {
+		input = struct{}{}
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("Telegram HTTP %d", response.StatusCode)
+	body, err := json.Marshal(input)
+	if err != nil {
+		return fmt.Errorf("encode Telegram %s request", method)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.telegram.org/bot"+t.BotToken+"/"+method, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("build Telegram %s request", method)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("Telegram %s could not connect", method)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("Telegram %s HTTP %d", method, res.StatusCode)
 	}
 	var result struct {
-		OK bool `json:"ok"`
+		OK     bool            `json:"ok"`
+		Result json.RawMessage `json:"result"`
 	}
-	d := json.NewDecoder(response.Body)
-	if err := d.Decode(&result); err != nil {
-		return fmt.Errorf("Telegram JSON: %w", err)
+	if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&result); err != nil || !result.OK {
+		return fmt.Errorf("Telegram %s returned an invalid response", method)
 	}
-	var extra any
-	if err := d.Decode(&extra); err != io.EOF {
-		return errors.New("unexpected data after Telegram JSON")
-	}
-	if !result.OK {
-		return errors.New("Telegram returned ok=false")
+	if output != nil {
+		if err := json.Unmarshal(result.Result, output); err != nil {
+			return fmt.Errorf("Telegram %s returned an invalid result", method)
+		}
 	}
 	return nil
+}
+
+func (t Telegram) Send(ctx context.Context, text string) error {
+	return t.Call(ctx, "sendMessage", map[string]string{
+		"chat_id": t.ChatID,
+		"text":    Clip(text, 4096),
+	}, nil)
 }

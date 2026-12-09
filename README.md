@@ -1,126 +1,95 @@
 # Universal Server Manager (USM)
 
-USM keeps your GitLab up to date by itself. Every night, at a time you pick, it backs up
-GitLab, installs the next version, checks that GitLab still works, and sends
-each step to your Telegram group.
+USM upgrades apt-installed GitLab CE or EE and can apply security patches to the GitLab host's operating system. It recommends maintenance windows from observed GitLab activity. Each team runs its own USM instance. Telegram and Discord are optional.
 
-It works with GitLab installed with apt on Ubuntu or Debian (amd64 or arm64).
+## Supported systems
 
-## Before you start
+| System | Supported releases | Architecture |
+| --- | --- | --- |
+| Ubuntu LTS | 22.04, 24.04, 26.04 | amd64, arm64 |
+| Debian | 12, 13 | amd64, arm64 |
 
-Get these two things ready:
-
-1. **Telegram bot token.** In Telegram, open
-   [@BotFather](https://t.me/BotFather), send `/newbot`, and follow the
-   steps. Copy the token it gives you.
-2. **Telegram group ID.** Add your bot to your group. In the group, send
-   `/start@your_bot_username`. Then open this link in a browser, with your
-   bot token in place of `<bot-token>`:
-
-   ```text
-   https://api.telegram.org/bot<bot-token>/getUpdates
-   ```
-
-   Find `"chat":{"id":` and copy the number after it, including the `-`.
+Both the controller and GitLab host need a supported release with APT and running systemd. Setup detects both hosts, and `usm platform` displays the local platform. The GitLab host needs an official GitLab CE or EE Linux package for its OS release and architecture. Check the GitLab matrix for the minimum GitLab version on your OS. [GitLab Linux package compatibility](https://docs.gitlab.com/install/package/)
 
 ## Install
 
-Run this on your GitLab server:
+Run the installer on the USM controller. The controller can be the GitLab server or a separate Linux host with systemd.
 
 ```sh
 curl -fsSL https://teinfai.github.io/usm.sh | sudo bash
 ```
 
-Most questions show a default in `[brackets]`. Press Enter to use it. You
-only need to type:
+Provide the GitLab URL, the time zone, and the backup directory. For a separate controller, follow the SSH key and helper setup printed by the installer. Use a dedicated SSH account separate from GitLab's `git` account and provision the helper from the same USM release. USM verifies the SSH host key. The helper has a dedicated sudo rule for USM's GitLab operations.
 
-- your GitLab web address, like `https://gitlab.example.com`
-- the Telegram bot token
-- the Telegram group ID
-- the update time in 24-hour format, like `23:30` (or press Enter for `02:00`)
+New installs check every four hours. Choose **check only** or enable automatic patch upgrades. The default maintenance window is **02:00–04:30** in the selected time zone. Setup displays a window recommendation before asking for the start and end times. Existing installs keep their schedule and Telegram configuration and can automate patch upgrades. Minor and major upgrades require operator approval.
 
-At the end, USM sends a test message to your Telegram group. If you see it,
-you are done.
+### Alerts and chat access
 
-**USM on a different server?** Answer `n` to `Is GitLab on this server?`.
-The installer then shows a few commands to run on the GitLab server. SSH must
-be on, on the GitLab server. USM uses SSH even when it runs on the same
-server.
+- **None** is the default. USM writes local logs and all host commands remain available.
+- **Telegram** requires a bot from `@BotFather`, its token, and the negative ID of the group or supergroup where it was added. Configure the bot for polling. Use `/menu@your_bot_username` if Telegram privacy mode limits unaddressed commands. [Telegram bot setup](https://core.telegram.org/bots/features)
+- **Discord** requires a bot token and a server text channel ID. Install the app on the server with bot and application command access. Grant the bot permission to view the channel and send messages, and members permission to use application commands. Leave the Interactions Endpoint URL blank for Gateway delivery. [Discord slash commands](https://discord.com/blog/slash-commands-are-here)
 
-## Update USM
+Use a group or channel whose members can administer GitLab. All members of that destination can invoke the configured USM commands. Existing Telegram private-chat IDs continue to receive alerts. Reconfigure to a group to enable commands. Keep bot tokens on the host.
 
-```sh
-sudo usm update
+The routine digest defaults to **09:00** local time. Critical advisory matches and upgrade progress and results are sent when they occur. USM attempts each alert once and logs delivery failures while automation continues.
+
+## Maintenance and recovery
+
+USM checks the package repository and GitLab's required upgrade stops. It offers the latest patch on the installed release series before a minor or major jump. It also evaluates official GitLab patch advisories against the installed version. Advisory status is `critical`, `normal`, or `unknown`. `unknown` means the published data available to USM did not establish the classification. [GitLab upgrade paths](https://docs.gitlab.com/update/upgrade_paths/)
+
+The window recommendation uses up to 14 days of available GitLab web, API, and Git-over-SSH logs. It reports how much history it found. During an automatic upgrade window, recent activity defers the upgrade for 30 minutes. If the window closes, USM tries again at the next window. It recalculates the next package and reruns the checks before installing. Request history cannot identify every running CI job. Check active jobs before starting a manual upgrade. [GitLab logging](https://docs.gitlab.com/administration/logs/)
+
+An upgrade takes one step on the supported path. USM checks the available disk space, replaces its previous backup with a fresh GitLab and configuration backup, installs the exact package, and checks readiness. Keep independent backups for any external database or object storage. If installation or readiness fails, USM attempts to restore the backup and pauses future upgrades until an operator reviews the failure. Restoring a backup removes changes made after that backup.
+
+## OS security patches
+
+OS patching targets the GitLab host over the existing SSH connection, including when the controller is a separate machine. Install the distro's `unattended-upgrades` package on the GitLab host. USM uses the installed release's vendor security repositories, including Ubuntu Pro security repositories when configured. It excludes GitLab packages and keeps automatic reboots and removals disabled. Operating-system release upgrades and reboots are separate host maintenance. Packages can still restart services during installation. [Ubuntu automatic updates](https://ubuntu.com/server/docs/how-to/software/automatic-updates/) · [Debian unattended upgrades](https://manpages.debian.org/trixie/unattended-upgrades/unattended-upgrade.8.en.html)
+
+1. Preview eligible packages with `sudo -u usm usm os-check`.
+2. Apply them once with `sudo -u usm usm os-patch --yes`, or opt into automatic patching with `sudo -u usm usm os-schedule auto 05:00 06:00`. Those times are an example. Choose a window that does not overlap an enabled GitLab upgrade window.
+3. Check `sudo -u usm usm os-status` for the last outcome, the detected OS, and any reboot marker. Use `sudo -u usm usm os-schedule off` to turn automatic OS patching off.
+
+Automatic OS patching defaults to **off**. When enabled, USM checks recent GitLab activity and tries again after 30 minutes when it defers within the window. It verifies GitLab readiness after patching and pauses OS patching after a failure. Review the host and the OS package manager logs before running `sudo -u usm usm os-resume`. The GitLab backup and restore workflow covers GitLab upgrades. OS patch recovery uses your host backup or snapshot process. USM leaves the distro's own update schedule under host administration.
+
+## Host commands
+
+Run operations as `usm` unless the command calls for `sudo` alone.
+
+| Command | Purpose |
+| --- | --- |
+| `sudo -u usm usm status` | Show recorded state, installed version, and upgrade path. |
+| `sudo -u usm usm check` | Check the next package and advisory now. |
+| `sudo -u usm usm window` | Scan GitLab's recent history and recommend a quiet window. |
+| `sudo -u usm usm run --now` | Install one eligible step immediately. |
+| `sudo -u usm usm schedule` | Show the check interval, maintenance window, and policy. |
+| `sudo -u usm usm schedule 240 02:00 04:30 auto` | Check every four hours and enable automatic patches in this window. Use `check` for a check-only policy. |
+| `sudo -u usm usm alerts 09:00` | Set the routine digest time. Use `off` to disable the digest. |
+| `sudo -u usm usm retention 7` | Set the retention, in days, for USM logs. |
+| `usm platform` | Show the detected local OS and architecture. |
+| `sudo -u usm usm os-status` | Show the GitLab host OS, patch status, and any reboot marker. |
+| `sudo -u usm usm os-check` | Preview eligible OS security patches. |
+| `sudo -u usm usm os-patch --yes` | Apply OS security patches once. |
+| `sudo -u usm usm os-schedule` | Show or change automatic OS patching. |
+| `sudo -u usm usm os-resume` | Resume OS patching after reviewing a failure. |
+| `sudo -u usm usm test` | Verify the GitLab connection and permissions and attempt a test alert if configured. |
+| `sudo -u usm usm resume` | Resume upgrades after reviewing a failure. |
+| `sudo -u usm usm restore --yes` | Restore the last USM backup. |
+| `sudo usm update` | Update USM and retain settings. |
+| `sudo usm uninstall` | Remove USM. Keep settings and logs unless you opt to purge them. |
+
+Timestamped controller logs are in `/var/log/usm`. New remote step logs are in `/var/log/usm-remote` on the GitLab host. Both default to seven days of retention. GitLab backups have their own lifecycle. If GitLab runs on another host, uninstall prints the helper and SSH key cleanup to perform there.
+
+## Chat commands
+
+Use `/menu` to open the action list, or invoke `/status`, `/check`, `/window`, `/upgrade`, `/schedule`, or `/alerts` directly. Schedule and alert changes and manual upgrades show a preview for the person who requested the action to confirm. An upgrade confirmation applies to the exact installed and target packages shown in its preview. Change credentials, restore backups, resume after failure, set retention, or uninstall from the host.
+
+Settings examples show the Telegram text syntax. On Discord, enter the same values in the command's settings field.
+
+```text
+/schedule 240 02:00 04:30 auto
+/alerts 09:00
 ```
-
-It installs the newest USM, keeps your settings, and runs all the
-checks again. GitLab and your backups are not touched. USM older than
-v0.5.0 doesn't have this command; run the install line once instead.
-
-## What it does every night
-
-First it checks for a new version. If there is none, it tells your Telegram group "checked, no new version" and stops for the night.
-
-1. Deletes the previous USM backup, then backs up GitLab and its settings.
-2. Installs the next version on GitLab's official upgrade path. One
-   version per night.
-3. Checks that GitLab works.
-4. Keeps this backup until the next update, so you can go back later. If
-   the update fails, USM puts the backup back by itself, then stops and
-   tells your Telegram group.
-
-USM does not pause CI. GitLab restarts during the update, so pick a
-time when nobody runs CI jobs.
-
-## If something goes wrong
-
-- If a step fails, USM stops and tells your Telegram group. Fix the problem,
-  then run `sudo -u usm usm resume`.
-- If an update fails, USM goes back to the backup by itself and stops.
-  Check GitLab, then run `sudo -u usm usm resume`. If going back
-  also fails, the backup stays, and you can try again with
-  `sudo -u usm usm restore --yes`.
-- Logs are in `/var/log/usm`.
-
-## Commands
-
-| Command | What it does |
-|---|---|
-| `sudo -u usm usm status` | Shows the installed version and the upgrade path. |
-| `sudo -u usm usm test` | Checks every connection and sends a test message. |
-| `sudo -u usm usm run --now` | Updates one version now, without waiting for the update time. |
-| `sudo -u usm usm resume` | Starts the nightly updates again after a stop. |
-| `sudo -u usm usm restore --yes` | Puts back the last backup (from before the last update). Changes made since then are lost. |
-| `sudo usm update` | Installs the newest USM and keeps your settings. |
-| `sudo usm uninstall` | Removes USM. Asks before deleting settings and logs. |
-
-## Good to know
-
-- Before each update, USM checks there is room for one full backup (it
-  may delete its previous backup to make room). If not, it skips that
-  night and tells your Telegram group how much space it needs.
-  `usm test` checks this too.
-- If an update fails, USM restores the backup by itself. It never touches
-  GitLab after a good update.
-- The backup does not include object storage or an outside database. Back
-  those up yourself.
-- GitLab's own small database backup before each update stays on. Delete
-  old ones in the backup folder when you no longer need them.
-- USM checks GitLab with GitLab's own readiness check, run on the GitLab
-  server. No GitLab token is needed.
-
-## Uninstall
-
-```sh
-sudo usm uninstall
-```
-
-USM older than v0.5.0: `curl -fsSL https://teinfai.github.io/usm.sh | sudo bash -s -- --uninstall`
 
 ## License
 
-USM is free and open source under the [MIT License](LICENSE).
-Copyright (c) 2026 teinfai.
-
-USM comes with no warranty. It changes a live GitLab server, so try it on a
-test copy first and keep your own backups.
+USM is released under the [MIT License](LICENSE). Run the first upgrade against a test GitLab instance and keep independent backups before using it on production.
