@@ -45,18 +45,20 @@ type confirmation struct {
 }
 
 type controller struct {
-	version  string
-	commands []command
-	action   Action
-	sender   notify.Sender
-	workers  chan struct{}
-	mu       sync.Mutex
-	pending  map[string]confirmation
+	configPath string
+	version    string
+	commands   []command
+	action     Action
+	sender     notify.Sender
+	workers    chan struct{}
+	mu         sync.Mutex
+	pending    map[string]confirmation
 }
 
-func Run(ctx context.Context, c *config.Config, version string, action Action) error {
+func Run(ctx context.Context, c *config.Config, version, configPath string, action Action) error {
 	b := &controller{
-		version: version,
+		configPath: configPath,
+		version:    version,
 		commands: []command{
 			{"menu", "Menu", "Open the USM menu", false},
 			{"status", "Status", "Show the current GitLab and USM status", false},
@@ -161,6 +163,7 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 	}
 	if name == "help" {
 		b.reply(send, "What would you like to do?", [][]button{
+			{{"Change GitLab update time", "usm:menu:schedule"}},
 			{{"Set up a daily summary", "usm:menu:alerts"}},
 			{{"See all commands", "usm:menu:menu"}},
 		})
@@ -177,6 +180,10 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 			rows = [][]button{{{"Update USM", "usm:self-update:" + latest}}}
 		}
 		b.reply(send, release.Status(b.version, latest), rows)
+		return
+	}
+	if name == "schedule" && argument == "" && strings.HasPrefix(actor, "telegram:") {
+		b.schedulePicker("", send)
 		return
 	}
 	text, apply, err := b.action(ctx, name, argument)
@@ -262,6 +269,14 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 		return
 	}
 	switch operation {
+	case "pick-time":
+		if strings.HasPrefix(actor, "telegram:") {
+			b.schedulePicker(value, send)
+		}
+	case "schedule":
+		if strings.HasPrefix(actor, "telegram:") && len(strings.Fields(value)) == 2 {
+			b.prepare(ctx, actor, "schedule", value, send)
+		}
 	case "alerts":
 		if strings.HasPrefix(actor, "telegram:") {
 			b.prepare(ctx, actor, "alerts", value, send)

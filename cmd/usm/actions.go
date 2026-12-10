@@ -23,29 +23,31 @@ func planSettings(c *config.Config, command string, args []string) (string, sett
 	switch command {
 	case "schedule":
 		if len(args) != 0 {
-			if len(args) != 4 || (args[3] != "check" && args[3] != "auto") {
-				return "", nil, errors.New("use schedule <check-minutes> <start-HH:MM> <end-HH:MM> <check|auto>")
+			next := c.Schedule
+			if len(args) == 4 && (args[3] == "check" || args[3] == "auto") {
+				minutes, err := strconv.Atoi(args[0])
+				if err != nil {
+					return "", nil, errors.New("check interval must be a number of minutes")
+				}
+				next.CheckMinutes, next.AutoPatch = minutes, args[3] == "auto"
+				args = args[1:3]
 			}
-			minutes, err := strconv.Atoi(args[0])
-			if err != nil {
-				return "", nil, errors.New("check interval must be a number of minutes")
+			if len(args) != 2 {
+				return "", nil, errors.New("use schedule <start-HH:MM> <end-HH:MM> or schedule <check-minutes> <start-HH:MM> <end-HH:MM> <check|auto>")
 			}
+			next.Start, next.End = args[0], args[1]
 			edit = func(s *config.Settings) error {
 				if s.Schedule != c.Schedule {
 					return errors.New("schedule changed since this request was opened")
 				}
-				s.Schedule.CheckMinutes, s.Schedule.Start, s.Schedule.End, s.Schedule.AutoPatch = minutes, args[1], args[2], args[3] == "auto"
+				s.Schedule = next
 				return nil
 			}
 			if err := edit(&settings); err != nil {
 				return "", nil, err
 			}
 		}
-		policy := "check only"
-		if settings.Schedule.AutoPatch {
-			policy = "automatic patch upgrades"
-		}
-		return fmt.Sprintf("Check every %d minutes. Maintenance window %s–%s (%s). Policy: %s.", settings.Schedule.CheckMinutes, settings.Schedule.Start, settings.Schedule.End, settings.Schedule.Timezone, policy), edit, settings.Validate()
+		return settings.Schedule.Summary(), edit, settings.Validate()
 	case "alerts":
 		if len(args) > 1 {
 			return "", nil, errors.New("use alerts <digest-HH:MM|off>")
@@ -113,7 +115,7 @@ func runBot(path string, c *config.Config) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	err := bot.Run(ctx, c, version, func(ctx context.Context, command, argument string) (string, bot.Confirm, error) {
+	err := bot.Run(ctx, c, version, path, func(ctx context.Context, command, argument string) (string, bot.Confirm, error) {
 		current, err := config.Load(path)
 		if err != nil {
 			return "", nil, err
@@ -127,7 +129,7 @@ func runBot(path string, c *config.Config) error {
 			}
 			return selfUpdatePreview(ctx, path, current, argument)
 		case "status":
-			text, err := j.StatusText()
+			text, err := j.StatusText(ctx)
 			return text, nil, err
 		case "check":
 			plan, err := j.Check()
@@ -175,9 +177,9 @@ func runBot(path string, c *config.Config) error {
 				return text, nil, err
 			}
 			if edit == nil {
-				if command == "schedule" {
+				if command == "schedule" && current.Alerts.Provider == "discord" {
 					text += "\nTo change it, supply check minutes, start, end, and check or auto. Example: 240 02:00 04:30 auto."
-				} else if current.Alerts.Provider == "discord" {
+				} else if command == "alerts" && current.Alerts.Provider == "discord" {
 					text += "\nTo change the daily summary, enter a time like 09:00 or off in settings."
 				}
 				return text, nil, nil

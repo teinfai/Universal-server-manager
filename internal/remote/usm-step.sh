@@ -68,7 +68,7 @@ case "$command" in
         fi
     fi
     awk '/^MemTotal:/ { total=$2 } /^MemAvailable:/ { avail=$2 }
-        END { if (total && avail != "") printf "RAM: %.2f GiB available of %.2f GiB\n", avail/1048576, total/1048576
+        END { if (total > 0 && avail != "" && avail <= total) printf "RAM: %.2f GiB used of %.2f GiB (%.0f%%), %.2f GiB available\n", (total-avail)/1048576, total/1048576, 100*(total-avail)/total, avail/1048576
               else print "RAM: unavailable" }' /proc/meminfo || echo 'RAM: unavailable'
     cpu_sample() { awk '/^cpu / { for (i=2; i<=9; i++) total+=$i; printf "%.0f %.0f\n", total, $5+$6; exit }' /proc/stat; }
     if read -r total idle < <(cpu_sample) && sleep 1 && read -r total2 idle2 < <(cpu_sample) &&

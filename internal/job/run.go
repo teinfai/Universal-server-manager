@@ -179,6 +179,16 @@ func (j *Job) end(result, detail, message string) int {
 	return 0
 }
 
+const unavailableUsage = "Disk: unavailable\nRAM: unavailable\nCPU: unavailable"
+
+func (j *Job) serverReport(ctx context.Context, args ...string) string {
+	output, err := j.remote.Privileged(ctx, "failure-report", args...)
+	if report := strings.TrimSpace(output); err == nil && report != "" {
+		return report
+	}
+	return unavailableUsage
+}
+
 func (j *Job) problem(reason string, cause error) string {
 	var args []string
 	var step *remote.StepExit
@@ -195,14 +205,10 @@ func (j *Job) problem(reason string, cause error) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	output, err := j.remote.Privileged(ctx, "failure-report", args...)
-	stats := "Disk: unavailable\nRAM: unavailable\nCPU: unavailable"
-	if report := strings.TrimSpace(output); err == nil && report != "" {
-		if line, rest, ok := strings.Cut(report, "\n"); ok && strings.HasPrefix(line, "Reason: ") && step != nil {
-			reason = strings.TrimPrefix(line, "Reason: ")
-			report = rest
-		}
-		stats = report
+	stats := j.serverReport(ctx, args...)
+	if line, rest, ok := strings.Cut(stats, "\n"); ok && strings.HasPrefix(line, "Reason: ") && step != nil {
+		reason = strings.TrimPrefix(line, "Reason: ")
+		stats = rest
 	}
 	reason = notify.Clip(j.sender.Redact(strings.Join(strings.Fields(reason), " ")), 500)
 	return "Reason: " + reason + "\nGitLab server at the time\n" + stats
@@ -555,7 +561,7 @@ func (j *Job) Restore(yes bool) int {
 }
 
 func (j *Job) Status() int {
-	view, err := j.StatusText()
+	view, err := j.StatusText(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, j.sender.Redact(err.Error()))
 		return 1

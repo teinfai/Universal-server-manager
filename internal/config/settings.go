@@ -18,6 +18,18 @@ type Settings struct {
 	LogRetentionDays int      `json:"log_retention_days"`
 }
 
+func (s Schedule) Summary() string {
+	policy := "check only"
+	if s.AutoPatch {
+		policy = "automatic patch upgrades"
+	}
+	end := s.End
+	if end < s.Start {
+		end += " next day"
+	}
+	return fmt.Sprintf("GitLab update window: %s–%s (%s)\nMode: %s\nCheck every %d minutes.", s.Start, end, s.Timezone, policy, s.CheckMinutes)
+}
+
 func (c *Config) settings() Settings {
 	return Settings{Schedule: c.Schedule, OSPatch: c.OSPatch, Digest: c.Alerts.Digest, LogRetentionDays: c.LogRetentionDays}
 }

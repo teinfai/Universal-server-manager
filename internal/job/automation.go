@@ -221,12 +221,18 @@ func (j *Job) recordCheck(plan Plan, checkErr error) error {
 	return nil
 }
 
-func (j *Job) StatusText() (string, error) {
+func (j *Job) StatusText(ctx context.Context) (string, error) {
 	s, err := state.Load(j.config.StateDir)
 	if err != nil {
 		return "", err
 	}
-	return j.statusText(s), nil
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	usage := unavailableUsage
+	if err := j.remote.Connect(ctx); err == nil {
+		usage = j.serverReport(ctx)
+	}
+	return "GitLab server usage\n" + usage + "\n\n" + j.statusText(s), nil
 }
 
 func (j *Job) statusText(s *state.State) string {
