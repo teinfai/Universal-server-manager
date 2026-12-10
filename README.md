@@ -29,7 +29,7 @@ New installs check every four hours. Choose **check only** or enable automatic p
 - **Telegram** requires a bot from `@BotFather`, its token, and the negative ID of the group or supergroup where it was added. Configure the bot for polling. Use `/menu@your_bot_username` if Telegram privacy mode limits unaddressed commands. [Telegram bot setup](https://core.telegram.org/bots/features)
 - **Discord** requires a bot token and a server text channel ID. Install the app on the server with bot and application command access. Grant the bot permission to view the channel and send messages, and members permission to use application commands. Leave the Interactions Endpoint URL blank for Gateway delivery. [Discord slash commands](https://discord.com/blog/slash-commands-are-here)
 
-Use a group or channel whose members can administer GitLab. All members of that destination can invoke the configured USM commands. Existing Telegram private-chat IDs continue to receive alerts. Reconfigure to a group to enable commands. Keep bot tokens on the host.
+Use a group or channel whose members can administer GitLab. All members of that destination can use ordinary upgrade commands. Retrying a paused upgrade in Telegram requires a current group owner or administrator. Existing Telegram private-chat IDs continue to receive alerts. Reconfigure to a group to enable commands. Keep bot tokens on the host.
 
 The routine digest defaults to **09:00** local time. Critical advisory matches and upgrade progress and results are sent when they occur. USM attempts each alert once and logs delivery failures while automation continues.
 
@@ -81,7 +81,9 @@ Timestamped controller logs are in `/var/log/usm`. New remote step logs are in `
 
 ## Chat commands
 
-Use `/menu` to open the action list, or invoke `/status`, `/check`, `/window`, `/upgrade`, `/schedule`, or `/alerts` directly. Schedule and alert changes and manual upgrades show a preview for the person who requested the action to confirm. An upgrade confirmation applies to the exact installed and target packages shown in its preview. Change credentials, restore backups, resume after failure, set retention, or uninstall from the host.
+Use `/menu` to open the action list, or invoke `/status`, `/check`, `/window`, `/upgrade`, `/schedule`, or `/alerts` directly. Schedule and alert changes and manual upgrades show a preview for the person who requested the action to confirm. An upgrade confirmation applies to the exact installed and target packages shown in its preview. Change credentials, restore backups, resume manually, set retention, or uninstall from the host.
+
+When upgrades are paused, **Upgrade** shows the saved reason. In Telegram, a group administrator can select **Check again**. If the checks pass, that administrator has five minutes to select **Retry once** for the displayed versions. USM verifies their role with Telegram again at confirmation. It keeps the recovery copy until it records a replacement. Insufficient space for both keeps the pause and existing copy in place. A successful retry clears the pause. If USM cannot confirm that recovery is safe, review the failure on the host. [Telegram administrator lookup](https://core.telegram.org/bots/api#getchatadministrators)
 
 Settings examples show the Telegram text syntax. On Discord, enter the same values in the command's settings field.
 

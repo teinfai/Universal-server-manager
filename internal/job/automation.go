@@ -23,6 +23,9 @@ type Plan struct {
 	Next            string
 	Advisory        string
 	AdvisoryDetails string
+	PauseReason     string
+	failure         state.Run
+	backup          state.Backup
 }
 
 func (p Plan) String() string {
@@ -49,13 +52,13 @@ type packagePlan struct {
 	path    []gitlab.Version
 }
 
-func (j *Job) discover(includeAdvisory bool) (packagePlan, error) {
+func (j *Job) discover(includeAdvisory, refresh bool) (packagePlan, error) {
 	var p packagePlan
 	pkg, current, err := gitlab.Package(j.remote)
 	if err != nil {
 		return p, fmt.Errorf("GitLab package: %w", err)
 	}
-	versions, err := gitlab.Versions(j.remote, pkg, current)
+	versions, err := gitlab.Versions(j.remote, pkg, current, refresh)
 	if err != nil {
 		return p, fmt.Errorf("package list: %w", err)
 	}
@@ -103,7 +106,7 @@ func (j *Job) checkPlan() (packagePlan, error) {
 			return packagePlan{}, errors.New("the last remote step is still running or has no known result")
 		}
 	}
-	return j.discover(true)
+	return j.discover(true, true)
 }
 
 func (j *Job) begin() (*os.File, error) {
@@ -145,6 +148,13 @@ func (j *Job) Preview() (Plan, error) {
 		return Plan{}, err
 	}
 	defer lock.Close()
+	if j.state.Stopped {
+		reason := j.state.StopReason
+		if reason == "" {
+			reason = "No reason was recorded."
+		}
+		return Plan{PauseReason: reason}, nil
+	}
 	if err := j.openLog(); err != nil {
 		return Plan{}, err
 	}
@@ -418,7 +428,7 @@ func (j *Job) Run(now bool) int {
 	if !j.now().Before(end) {
 		return j.deferUpgrade("maintenance window closed during preflight", start, end)
 	}
-	if code := j.install(p.pkg, p.current, next, start, end); code != 2 {
+	if code := j.install(p.pkg, p.current, next, start, end, false); code != 2 {
 		return code
 	}
 	return j.deferUpgrade(j.state.LastRun.Detail, start, end)
@@ -495,34 +505,52 @@ func (j *Job) upgrade(approved *Plan, actor string) (int, string) {
 	if approved != nil {
 		j.logf(fmt.Sprintf("Operator %q confirmed %s → %s", actor, approved.Installed, approved.Next))
 	}
-	if j.state.Stopped {
+	retry := approved != nil && approved.failure.Time != ""
+	if retry {
+		if !j.state.Stopped || j.state.LastRun != approved.failure || j.state.LastBackup != approved.backup {
+			return 2, "The pause changed. Open Upgrade again."
+		}
+	} else if j.state.Stopped {
 		return 2, "Upgrades are paused. Review the last failure and run usm resume on the host."
 	}
-	if err := j.connect(); err != nil {
-		code := j.skip("SSH connection failed", err)
-		return code, j.outcome
-	}
-	if code := j.checkInterrupted(); code != 0 {
-		return code, j.outcome
-	}
-	p, err := j.discover(false)
-	if err != nil {
-		code := j.skip("could not calculate the next version", err)
-		return code, j.outcome
+	var p packagePlan
+	if retry {
+		p, err = j.retryPlan(false)
+		if err != nil {
+			return 2, err.Error()
+		}
+	} else {
+		if err := j.connect(); err != nil {
+			code := j.skip("SSH connection failed", err)
+			return code, j.outcome
+		}
+		if code := j.checkInterrupted(); code != 0 {
+			return code, j.outcome
+		}
+		p, err = j.discover(false, true)
+		if err != nil {
+			code := j.skip("could not calculate the next version", err)
+			return code, j.outcome
+		}
 	}
 	if approved != nil && (p.Installed != approved.Installed || p.Next != approved.Next) {
+		if retry {
+			return 2, "The installed or next version changed. Open Upgrade again."
+		}
 		code := j.skip("the installed or next version changed; request a new preview", nil)
 		return code, j.outcome
 	}
 	if len(p.path) == 0 {
 		return 0, "No newer package on the GitLab upgrade path."
 	}
-	if err := j.preflight(); err != nil {
-		code := j.skip("GitLab preflight did not pass", err)
-		return code, j.outcome
+	if !retry {
+		if err := j.preflight(); err != nil {
+			code := j.skip("GitLab preflight did not pass", err)
+			return code, j.outcome
+		}
 	}
 	start, _ := j.maintenanceWindow(j.now())
-	code := j.install(p.pkg, p.current, p.path[0], start, time.Time{})
+	code := j.install(p.pkg, p.current, p.path[0], start, time.Time{}, retry)
 	if j.outcome == "" {
 		j.outcome = "Upgrade stopped. See the local log."
 	}

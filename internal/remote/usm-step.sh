@@ -25,11 +25,59 @@ read_dir() {
 }
 running() { systemctl is-active --quiet "usm-$1.service"; }
 
+backup_ready() {
+    local data=$1 etc_tar=$2 owner mode
+    [[ -d $data && ! -L $data && -f $data/backup_information.yml && -s $data/backup_information.yml && ! -L $data/backup_information.yml ]] || return 1
+    [[ -d $data/db && ! -L $data/db && -d $data/repositories && ! -L $data/repositories ]] || return 1
+    [[ -n $(find "$data/db" -type f -size +0c -print -quit) ]] || return 1
+    [[ -d $data-etc && ! -L $data-etc && -f $etc_tar && -s $etc_tar && ! -L $etc_tar ]] || return 1
+    read -r owner mode < <(stat -c '%u %a' -- "$etc_tar") || return 1
+    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 ))
+}
+
 case "$command" in
   check) [[ $# == 0 && -x /usr/local/sbin/usm-activity.sh && -r /etc/usm-backup-dir ]]; exit ;;
   services) [[ $# == 0 ]]; exec gitlab-ctl status ;;
   migrations) [[ $# == 0 ]]; exec gitlab-psql -t -A -c 'SELECT count(*) FROM batched_background_migrations WHERE status NOT IN (3, 6);' ;;
   apt-refresh) [[ $# == 0 ]]; exec apt-get update -qq ;;
+  install-space)
+    [[ $# == 2 && $1 =~ ^gitlab-(ce|ee)$ && $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+-(ce|ee)\.[0-9]+$ ]] || exit 64
+    arch=$(dpkg --print-architecture)
+    metadata=$(apt-cache --no-all-versions show "$1:$arch=$2")
+    installed=$(awk '$1 == "Installed-Size:" {print $2; exit}' <<< "$metadata")
+    download=$(awk '$1 == "Size:" {print $2; exit}' <<< "$metadata")
+    [[ $installed =~ ^[1-9][0-9]{0,12}$ && $download =~ ^[1-9][0-9]{0,15}$ ]] || exit 65
+    assignment=$(apt-config shell archive_dir 'Dir::Cache::archives/d')
+    [[ $assignment =~ ^archive_dir=\'(/[^\']*)\'$ ]] || exit 65
+    archive_dir=${BASH_REMATCH[1]}
+    [[ -d $archive_dir ]] || exit 65
+    cached=$archive_dir/${1}_${2}_${arch}.deb
+    if [[ -f $cached && ! -L $cached && $(stat -c %s -- "$cached") == "$download" ]]; then
+        expected=$(awk '$1 == "SHA256:" {print $2; exit}' <<< "$metadata")
+        if [[ $expected =~ ^[a-f0-9]{64}$ ]] && [[ $(sha256sum < "$cached") == "$expected  -" ]]; then
+            download=0
+        fi
+    fi
+    unpack=$(( installed * 1024 ))
+    unpack_dev=$(stat -Lc %d -- /opt/gitlab)
+    archive_dev=$(stat -Lc %d -- "$archive_dir")
+    if [[ $unpack_dev == "$archive_dev" ]]; then
+        unpack=$(( unpack + download ))
+    else
+        free=$(df -B1 --output=avail -- "$archive_dir" | tail -n 1)
+        if (( free <= download )); then
+            printf 'APT cache needs %d MiB, has %d MiB.\n' "$(( (download + 1048575) / 1048576 ))" "$(( free / 1048576 ))"
+            exit 0
+        fi
+    fi
+    free=$(df -B1 --output=avail -- /opt/gitlab | tail -n 1)
+    if (( free <= unpack )); then
+        printf 'GitLab package needs %d MiB, has %d MiB.\n' "$(( (unpack + 1048575) / 1048576 ))" "$(( free / 1048576 ))"
+    else
+        printf 'ok\n'
+    fi
+    exit 0
+    ;;
   gitlab-check) [[ $# == 0 ]]; exec gitlab-rake gitlab:check SANITIZE=true ;;
   activity) [[ $# == 0 ]]; exec /usr/local/sbin/usm-activity.sh ;;
   activity-recent) [[ $# == 0 ]]; exec /usr/local/sbin/usm-activity.sh recent ;;
@@ -60,6 +108,12 @@ case "$command" in
     [[ $# == 2 ]]; valid_name "$2"; read_dir; [[ $1 == "$backup_dir" ]]
     if [[ $command == backup-metadata ]]; then [[ ! -L $backup_dir/$2 && -s $backup_dir/$2/backup_information.yml ]]; exit; fi
     [[ ! -L $backup_dir/$2-etc ]]; exec ls -1 -- "$backup_dir/$2-etc"
+    ;;
+  backup-ready)
+    [[ $# == 3 ]]; read_dir; [[ $1 == "$backup_dir" ]]; valid_name "$2"
+    [[ $3 =~ ^gitlab_config_[0-9_]+\.tar$ ]]
+    backup_ready "$backup_dir/$2" "$backup_dir/$2-etc/$3"
+    exit
     ;;
   backup-remove)
     [[ $# == 2 && $2 =~ ^usm-[0-9]{8}-[0-9]{6}-[0-9]+\.[0-9]+\.[0-9]+(-etc|_gitlab_backup\.tar)?$ ]]; read_dir; [[ $1 == "$backup_dir" ]]

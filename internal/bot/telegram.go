@@ -143,6 +143,10 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		actor := "telegram:" + strconv.FormatInt(callback.From.ID, 10)
 		if !b.start(func() {
 			answer("")
+			if callback.Data == "usm:recheck:upgrade" {
+				b.telegramRetry(ctx, api, group, callback.From.ID, actor, send)
+				return
+			}
 			b.button(ctx, actor, callback.Data, send, send)
 		}) {
 			answer("USM is busy. Try again shortly.")
@@ -173,4 +177,43 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 	if !b.start(func() { b.prepare(ctx, actor, name, argument, send) }) {
 		b.reply(send, "USM is busy. Try again shortly.", nil)
 	}
+}
+
+func (b *controller) telegramRetry(ctx context.Context, api notify.Telegram, group, user int64, actor string, send reply) {
+	checkAdmin := func(ctx context.Context) error {
+		var admins []struct {
+			User   telegramUser `json:"user"`
+			Status string       `json:"status"`
+		}
+		lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := api.Call(lookup, "getChatAdministrators", map[string]int64{"chat_id": group}, &admins); err != nil {
+			return fmt.Errorf("Cannot verify Telegram group administrators. Try again later.")
+		}
+		for _, admin := range admins {
+			if admin.User.ID == user && !admin.User.IsBot && (admin.Status == "creator" || admin.Status == "administrator") {
+				return nil
+			}
+		}
+		return fmt.Errorf("Only a Telegram group administrator can retry a paused GitLab upgrade.")
+	}
+	if err := checkAdmin(ctx); err != nil {
+		b.reply(send, chatError(err), nil)
+		return
+	}
+	text, apply, err := b.action(ctx, "retry", "")
+	if err != nil {
+		b.reply(send, chatError(err), nil)
+		return
+	}
+	if apply == nil {
+		b.reply(send, text, nil)
+		return
+	}
+	b.offerConfirmation(actor, text, "Retry once", func(ctx context.Context, actor string) (string, error) {
+		if err := checkAdmin(ctx); err != nil {
+			return "", err
+		}
+		return apply(ctx, actor)
+	}, send)
 }

@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -11,11 +12,14 @@ import (
 
 	"github.com/teinfai/Universal-server-manager/internal/config"
 	"github.com/teinfai/Universal-server-manager/internal/notify"
+	"github.com/teinfai/Universal-server-manager/internal/state"
 )
 
 type Action func(ctx context.Context, command, argument string) (string, Confirm, error)
 
 type Confirm func(ctx context.Context, actor string) (string, error)
+
+var ErrUpgradePaused = errors.New("GitLab upgrades are paused")
 
 type command struct {
 	name        string
@@ -111,6 +115,13 @@ func (b *controller) report(err error) {
 	fmt.Fprintln(os.Stderr, time.Now().Format(time.RFC3339), b.sender.Redact(err.Error()))
 }
 
+func chatError(err error) string {
+	if errors.Is(err, state.ErrLocked) {
+		return "Another USM operation is running. Try again when it finishes."
+	}
+	return err.Error()
+}
+
 func (b *controller) prepare(ctx context.Context, actor, name, argument string, send reply) {
 	if ctx.Err() != nil {
 		return
@@ -141,20 +152,32 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 		return
 	}
 	text, apply, err := b.action(ctx, name, argument)
+	if errors.Is(err, ErrUpgradePaused) {
+		if strings.HasPrefix(actor, "telegram:") {
+			b.reply(send, text, [][]button{{{"Check again", "usm:recheck:upgrade"}}})
+		} else {
+			b.reply(send, text+"\nReview the failure on the host before running usm resume.", nil)
+		}
+		return
+	}
 	if err != nil {
-		b.reply(send, err.Error(), nil)
+		b.reply(send, chatError(err), nil)
 		return
 	}
 	if apply == nil {
 		b.reply(send, text, nil)
 		return
 	}
+	b.offerConfirmation(actor, text, "Confirm", apply, send)
+}
+
+func (b *controller) offerConfirmation(actor, text, label string, apply Confirm, send reply) {
 	token, ok := b.saveConfirmation(actor, apply)
 	if !ok {
 		b.reply(send, "Too many confirmations are pending. Try again shortly.", nil)
 		return
 	}
-	rows := [][]button{{{"Confirm", "usm:confirm:" + token}, {"Cancel", "usm:cancel:" + token}}}
+	rows := [][]button{{{label, "usm:confirm:" + token}, {"Cancel", "usm:cancel:" + token}}}
 	b.reply(send, text+"\n\nConfirmation expires in 5 minutes.", rows)
 }
 
@@ -215,10 +238,10 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 			b.reply(send, "Cancelled.", nil)
 			return
 		}
-		b.reply(send, "Confirmed. USM is applying the action.", nil)
+		b.reply(send, "Confirmation received.", nil)
 		text, err := apply(ctx, actor)
 		if err != nil {
-			text = err.Error()
+			text = chatError(err)
 		}
 		b.reply(finish, text, nil)
 	}

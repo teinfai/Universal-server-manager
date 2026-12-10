@@ -253,12 +253,14 @@ func Madison(output string, current Version) ([]Version, error) {
 	return versions, nil
 }
 
-func Versions(r *remote.Client, pkg string, current Version) ([]Version, error) {
+func Versions(r *remote.Client, pkg string, current Version, refresh bool) ([]Version, error) {
 	if err := config.Validate("package", pkg); err != nil {
 		return nil, err
 	}
-	if _, err := r.Privileged(context.Background(), "apt-refresh"); err != nil {
-		return nil, err
+	if refresh {
+		if _, err := r.Privileged(context.Background(), "apt-refresh"); err != nil {
+			return nil, err
+		}
 	}
 	output, err := r.Exec(context.Background(), "apt-cache madison "+pkg)
 	if err != nil {
@@ -383,7 +385,7 @@ func USMBackupEntries(r *remote.Client, dir string) ([]string, error) {
 	return entries, nil
 }
 
-func Disk(r *remote.Client, dir string) error {
+func Disk(r *remote.Client, dir string, reclaimOld bool) error {
 	if err := config.Validate("backup dir", dir); err != nil {
 		return err
 	}
@@ -422,19 +424,19 @@ func Disk(r *remote.Client, dir string) error {
 	if used.Sign() < 0 {
 		return errors.New("backup size exceeds GitLab size")
 	}
-	entries, err := USMBackupEntries(r, dir)
-	if err != nil {
-		return err
-	}
-	reclaim := new(big.Int)
-	for _, entry := range entries {
-		entrySize, err := size(entry)
+	if reclaimOld {
+		entries, err := USMBackupEntries(r, dir)
 		if err != nil {
 			return err
 		}
-		reclaim.Add(reclaim, entrySize)
+		for _, entry := range entries {
+			entrySize, err := size(entry)
+			if err != nil {
+				return err
+			}
+			free.Add(free, entrySize)
+		}
 	}
-	free.Add(free, reclaim)
 	if free.Cmp(used) <= 0 {
 		return &LowDisk{Need: used, Free: free}
 	}
