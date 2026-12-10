@@ -130,6 +130,9 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		defer cancel()
 		return api.Call(sendCtx, "sendMessage", request, nil)
 	}
+	reviewUpdate := func(user int64, actor, tag string) {
+		b.telegramApproval(ctx, api, group, user, actor, "self-update", tag, "Confirm USM update", send)
+	}
 	if callback := update.Callback; callback != nil {
 		if callback.From.ID == 0 || callback.From.IsBot || !strings.HasPrefix(callback.Data, "usm:") {
 			return
@@ -149,7 +152,11 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 				return
 			}
 			if tag, ok := strings.CutPrefix(callback.Data, "usm:self-update:"); ok && release.Valid(tag) {
-				b.telegramApproval(ctx, api, group, callback.From.ID, actor, "self-update", tag, "Confirm USM update", send)
+				reviewUpdate(callback.From.ID, actor, tag)
+				return
+			}
+			if callback.Data == "usm:menu:usm_update" {
+				reviewUpdate(callback.From.ID, actor, "")
 				return
 			}
 			b.button(ctx, actor, callback.Data, send, send)
@@ -179,7 +186,13 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		return
 	}
 	actor := "telegram:" + strconv.FormatInt(message.From.ID, 10)
-	if !b.start(func() { b.prepare(ctx, actor, name, argument, send) }) {
+	if !b.start(func() {
+		if name == "usm_update" && strings.TrimSpace(argument) == "" {
+			reviewUpdate(message.From.ID, actor, "")
+			return
+		}
+		b.prepare(ctx, actor, name, argument, send)
+	}) {
 		b.reply(send, "USM is busy. Try again shortly.", nil)
 	}
 }

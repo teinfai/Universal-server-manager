@@ -123,6 +123,12 @@ func runBot(path string, c *config.Config) error {
 		j := job.New(current)
 		defer j.Close()
 		switch command {
+		case "usm_check":
+			latest, err := latestUSM(ctx, "")
+			if err != nil {
+				return "", nil, err
+			}
+			return usmReleaseStatus(latest), nil, nil
 		case "self-update":
 			if current.Telegram != c.Telegram {
 				return "", nil, errors.New("Telegram settings changed. Restart the bot.")

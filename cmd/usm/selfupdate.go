@@ -17,28 +17,49 @@ import (
 	"github.com/teinfai/Universal-server-manager/internal/release"
 )
 
-func checkSelfUpdate(ctx context.Context, from, target string) error {
-	_, pendingErr := os.Stat("/etc/usm/.install-pending")
-	repair := target == from && release.Valid(target) && pendingErr == nil
-	if from != version || (!release.Newer(target, from) && !repair) {
-		return errors.New("The installed USM version has changed or is already current.")
+func canUpdateUSM(target string) bool {
+	if target == version && release.Valid(target) {
+		_, err := os.Stat("/etc/usm/.install-pending")
+		return err == nil
 	}
+	return release.Newer(target, version)
+}
+
+func latestUSM(ctx context.Context, expected string) (string, error) {
 	latest, err := release.Latest(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if latest != target {
-		return errors.New("The available USM release changed. Wait for the next release notice.")
+	if expected != "" && latest != expected {
+		return "", errors.New("The available USM release changed. Run /usm_update again.")
 	}
-	return nil
+	return latest, nil
+}
+
+func usmReleaseStatus(latest string) string {
+	text := fmt.Sprintf("Installed USM: %s\nLatest USM: %s\n", version, latest)
+	switch {
+	case version == latest:
+		return text + "USM is up to date."
+	case release.Newer(latest, version):
+		return text + "Update available. A group admin can run /usm_update."
+	case release.Valid(version):
+		return text + "The installed version is newer than the published release."
+	default:
+		return text + "This build has no release version to compare."
+	}
 }
 
 func selfUpdatePreview(ctx context.Context, path string, c *config.Config, tag string) (string, bot.Confirm, error) {
 	if path != configPath || c.Alerts.Provider != "telegram" {
 		return "", nil, errors.New("Use the configured Telegram bot on the USM controller.")
 	}
-	if err := checkSelfUpdate(ctx, version, tag); err != nil {
+	tag, err := latestUSM(ctx, tag)
+	if err != nil {
 		return "", nil, err
+	}
+	if !canUpdateUSM(tag) {
+		return usmReleaseStatus(tag), nil, nil
 	}
 	text := fmt.Sprintf("Update USM on %s from %s to %s? The USM bot will restart. GitLab will keep running.", c.ServerName, version, tag)
 	if c.SSH.Host != "localhost" && c.SSH.Host != "127.0.0.1" {
@@ -76,7 +97,11 @@ func selfUpdateWorker(command, from, target string) error {
 	if c.Alerts.Provider != "telegram" || !strings.HasPrefix(c.Telegram.ChatID, "-") {
 		return errors.New("A Telegram group is required")
 	}
-	err = checkSelfUpdate(context.Background(), from, target)
+	if from != version || !canUpdateUSM(target) {
+		err = errors.New("The installed USM version has changed or is already current.")
+	} else {
+		_, err = latestUSM(context.Background(), target)
+	}
 	if command == "queue-self-update" {
 		if err != nil {
 			return err

@@ -72,7 +72,11 @@ func Run(ctx context.Context, c *config.Config, action Action) error {
 	case "", "none":
 		return nil
 	case "telegram":
-		b.commands = append(b.commands, command{"version", "USM version", "Show the installed USM version", false})
+		b.commands = append(b.commands,
+			command{"version", "USM version", "Show the installed USM version", false},
+			command{"usm_check", "Check USM", "Check for a new USM release", false},
+			command{"usm_update", "Update USM", "Review and confirm a USM update", false},
+		)
 		return b.telegram(ctx, notify.Telegram{BotToken: c.Telegram.BotToken, ChatID: c.Telegram.ChatID})
 	case "discord":
 		return b.discord(ctx, notify.Discord{BotToken: c.Discord.BotToken, ChannelID: c.Discord.ChannelID})
