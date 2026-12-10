@@ -142,6 +142,15 @@ download_checksums() {
     [[ -s $download_dir/SHA256SUMS ]] || curl -fsSL --max-time 30 "$release_url/SHA256SUMS" -o "$download_dir/SHA256SUMS"
 }
 
+report_update_result() {
+    [[ -n ${USM_CONFIRMED_TARGET:-} ]] || return 0
+    if [[ $release_tag != "$USM_CONFIRMED_TARGET" || $(/usr/local/bin/usm version) != "$release_tag" || -e $install_pending ]]; then
+        printf 'Could not verify the installed USM release.\n' >&2
+        exit 1
+    fi
+    runuser -u usm -- /usr/local/bin/usm report-self-update "$1" || printf 'Could not report the USM update result.\n' >&2
+}
+
 skip_current_update() {
     [[ $mode == --update && -x /usr/local/bin/usm ]] || return 1
     local installed digest
@@ -160,7 +169,7 @@ skip_current_update() {
     printf 'USM %s is already up to date.\n' "$release_tag"
 }
 
-if skip_current_update; then exit 0; fi
+if skip_current_update; then report_update_result current; exit 0; fi
 download_checksums
 curl -fsSL "$release_url/usm-linux-$arch" -o "$download_dir/usm-linux-$arch"
 if ! (
@@ -190,7 +199,7 @@ printf 'Detected controller OS: %s\n' "$platform"
 
 if systemctl is-active --quiet usm.service; then
     printf 'USM is running. Wait for the job to finish before updating USM.\n'
-    exit 1
+    exit 75
 fi
 if ! id usm >/dev/null 2>&1; then
     useradd --system --user-group --home-dir /var/lib/usm --shell /usr/sbin/nologin usm
@@ -212,9 +221,9 @@ coproc USM_INSTALL_LOCK {
 }
 if [[ -z ${USM_INSTALL_LOCK[0]:-} ]] || ! IFS= read -r -u "${USM_INSTALL_LOCK[0]}" locked || [[ $locked != locked ]]; then
     printf 'USM is running. Wait for the job to finish before changing the installation.\n'
-    exit 1
+    exit 75
 fi
-if skip_current_update; then exit 0; fi
+if skip_current_update; then report_update_result current; exit 0; fi
 
 keep_settings=false
 config_path=/etc/usm/config.yaml
@@ -410,7 +419,7 @@ test_args=(test --config "$config_path")
 if [[ $mode == --update ]]; then test_args+=(--usm-update); fi
 if ! runuser -u usm -- "$binary" "${test_args[@]}"; then
     printf 'Fix the items above, then run the install line again.\n'
-    exit 1
+    exit 65
 fi
 if [[ $keep_settings == false ]]; then
     runuser -u usm -- "$binary" window --config "$config_path" || true
@@ -503,4 +512,5 @@ printf 'Installed. Review the maintenance schedule with sudo -u usm usm schedule
 printf 'View the GitLab host OS and OS patch schedule with sudo -u usm usm os-status.\n'
 printf 'Check: sudo -u usm usm status\n'
 printf 'Update later: sudo usm update\n'
+report_update_result installed
 exit 0

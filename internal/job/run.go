@@ -633,12 +633,27 @@ func (j *Job) Resume() int {
 	return 0
 }
 
-func (j *Job) Test(selfUpdate bool) int {
+func (j *Job) Test(selfUpdate bool, version string) int {
 	if err := j.openLog(); err != nil {
 		fmt.Println("FAIL log file:", j.sender.Redact(err.Error()))
 		return j.local(err)
 	}
 	failed := false
+	if j.config.Alerts.Provider != "none" && j.config.Alerts.Provider != "" {
+		message := "USM test message"
+		if selfUpdate {
+			message = "Installing USM " + version + ". Checking the server before restarting the USM bot."
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := j.sender.Send(ctx, j.config.ServerName+": "+message)
+		cancel()
+		if err != nil {
+			fmt.Println("WARN alert delivery:", j.sender.Redact(err.Error()))
+			j.logf("Alert test failed: " + err.Error())
+		} else {
+			fmt.Println("OK Alert delivery")
+		}
+	}
 	report := func(item string, err error) {
 		if err != nil {
 			failed = true
@@ -672,17 +687,6 @@ func (j *Job) Test(selfUpdate bool) int {
 	report("GitLab ready", gitlab.Ready(j.remote, j.config.GitLab.URL))
 	_, err = gitlab.Stops()
 	report("Stops file", err)
-	if j.config.Alerts.Provider != "none" && j.config.Alerts.Provider != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := j.sender.Send(ctx, j.config.ServerName+": USM test message")
-		cancel()
-		if err != nil {
-			fmt.Println("WARN alert delivery:", j.sender.Redact(err.Error()))
-			j.logf("Alert test failed: " + err.Error())
-		} else {
-			fmt.Println("OK Alert delivery")
-		}
-	}
 	if failed {
 		return 1
 	}

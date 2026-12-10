@@ -12,11 +12,11 @@ USM checks for GitLab updates, backs up GitLab, and installs one update at a tim
 | Set up the group's daily summary | In Telegram, open `/help` and tap **Set up a daily summary**. Choose a time or send `/alerts 07:30`, then confirm. |
 | Change the GitLab update time | Tap **Schedule** to see the current window first. Pick a preset or **Choose my own times**, then confirm the change. |
 | See GitLab disk space, CPU use, memory use, and upgrade status | Tap **Status** in Telegram, or run `sudo -u usm usm status` on the host |
-| Check for a GitLab update | `sudo -u usm usm check` |
+| Check for a GitLab update | Tap **Check GitLab updates** in Telegram, or run `sudo -u usm usm check` on the host |
 
 Updating **USM** keeps your settings and skips the install if you already have the latest release. Checking **GitLab** shows the next version. To install it, use **Upgrade** in Telegram or Discord. Check for active CI jobs first because GitLab restarts.
 
-**Update USM from Telegram** — USM sends one notice when a newer release is ready. Anyone in the configured group can tap **Update USM** and review the version. Only the person who requested it can tap **Confirm USM update** to install it. After installation, the next timer check removes the notice or marks it installed if Telegram cannot delete it.
+**Update USM from Telegram** — Tap **Update USM** to review the version, then **Confirm USM update**. Only the person who requested the update can confirm it. The group gets progress messages during the update. **USM update complete** shows the verified installed version. If the update fails, tap **Check USM** to see the installed version.
 
 ## Install
 

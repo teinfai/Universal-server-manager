@@ -65,7 +65,7 @@ func selfUpdatePreview(ctx context.Context, path string, c *config.Config, tag s
 			return "", fmt.Errorf("Could not start the USM update: %s (%w)", out, err)
 		}
 		fmt.Fprintf(os.Stderr, "USM update %s to %s confirmed by %s\n", version, tag, actor)
-		return "USM update queued for " + tag + ".", nil
+		return "", nil
 	}, nil
 }
 
@@ -97,16 +97,45 @@ func selfUpdateWorker(command, from, target string) error {
 		return cmd.Run()
 	}
 	if err == nil {
+		if sendErr := sendUpdateNotice(c, "Preparing USM "+target+". Downloading and verifying the installer.", false); sendErr != nil {
+			fmt.Fprintln(os.Stderr, "Could not send USM update progress:", sendErr)
+		}
 		err = installConfirmedRelease(target)
 	}
 	if err != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if sendErr := notify.FromConfig(c).Send(ctx, c.ServerName+": USM update to "+target+" did not finish. See journalctl -u usm-self-update."); sendErr != nil {
-			fmt.Fprintln(os.Stderr, sendErr)
+		message := "USM update to " + target + " failed. " + err.Error() + "\nFor details on the host, run journalctl -u usm-self-update."
+		if sendErr := sendUpdateNotice(c, message, true); sendErr != nil {
+			fmt.Fprintln(os.Stderr, "Could not send USM update result:", sendErr)
 		}
 	}
 	return err
+}
+
+func sendUpdateNotice(c *config.Config, message string, showCheck bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sender := notify.FromConfig(c)
+	message = c.ServerName + ": " + message
+	if !showCheck {
+		return sender.Send(ctx, message)
+	}
+	api := notify.Telegram{BotToken: c.Telegram.BotToken, ChatID: c.Telegram.ChatID}
+	return api.Call(ctx, "sendMessage", map[string]any{
+		"chat_id": api.ChatID, "text": notify.Clip(sender.Redact(message), 4096),
+		"reply_markup": map[string]any{"inline_keyboard": [][]map[string]string{{{"text": "Check USM", "callback_data": "usm:menu:usm_check"}}}},
+	}, nil)
+}
+
+func reportInstalledUSM(alreadyInstalled bool) error {
+	c, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	message := "USM update complete. Installed version: " + version + "."
+	if alreadyInstalled {
+		message = "USM " + version + " is already installed."
+	}
+	return sendUpdateNotice(c, message, false)
 }
 
 func installConfirmedRelease(target string) error {
@@ -120,7 +149,7 @@ func installConfirmedRelease(target string) error {
 		download := exec.Command("/usr/bin/curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--max-time", "60", "-o", filepath.Join(dir, file), release.Downloads+"/download/"+target+"/"+file)
 		download.Stderr = os.Stderr
 		if err := download.Run(); err != nil {
-			return err
+			return fmt.Errorf("Could not download %s: %w", file, err)
 		}
 	}
 	manifest, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))
@@ -138,5 +167,17 @@ func installConfirmedRelease(target string) error {
 	cmd := exec.Command("/bin/bash", script, "--update")
 	cmd.Env = append(os.Environ(), "USM_CONFIRMED_FROM="+version, "USM_CONFIRMED_TARGET="+target)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			switch exit.ExitCode() {
+			case 75:
+				return errors.New("The server is busy. Try again after the current USM job finishes.")
+			case 65:
+				return errors.New("An installation check failed. Review the host log before trying again.")
+			}
+		}
+		return fmt.Errorf("The installer did not finish: %w", err)
+	}
+	return nil
 }

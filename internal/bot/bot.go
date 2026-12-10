@@ -62,7 +62,7 @@ func Run(ctx context.Context, c *config.Config, version, configPath string, acti
 		commands: []command{
 			{"menu", "Menu", "Open the USM menu", false},
 			{"status", "Status", "Show the current GitLab and USM status", false},
-			{"check", "Check now", "Check for a GitLab update now", false},
+			{"check", "Check GitLab updates", "Check for a GitLab update", false},
 			{"upgrade", "Upgrade", "Review and confirm the next GitLab upgrade", false},
 			{"schedule", "Schedule", "View or change the maintenance schedule", true},
 			{"alerts", "Alerts", "View or change alert timing", true},
@@ -196,7 +196,11 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 		return
 	}
 	if err != nil {
-		b.reply(send, chatError(err), nil)
+		message := chatError(err)
+		if name == "check" {
+			message = "Could not check for GitLab updates. " + message
+		}
+		b.reply(send, message, nil)
 		return
 	}
 	if apply == nil {
@@ -298,6 +302,8 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 		if err != nil {
 			text = chatError(err)
 		}
-		b.reply(finish, text, nil)
+		if text != "" {
+			b.reply(finish, text, nil)
+		}
 	}
 }

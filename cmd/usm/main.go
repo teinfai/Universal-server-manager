@@ -60,6 +60,9 @@ func execute(args []string) int {
 		return 2
 	}
 	command := args[0]
+	if command == "report-self-update" && len(args) == 2 && (args[1] == "installed" || args[1] == "current") {
+		return report(reportInstalledUSM(args[1] == "current"))
+	}
 	if (command == "queue-self-update" || command == "apply-self-update") && len(args) == 3 {
 		return report(selfUpdateWorker(command, args[1], args[2]))
 	}
@@ -181,7 +184,7 @@ func execute(args []string) int {
 	case "restore":
 		return j.Restore(yes)
 	case "test":
-		return j.Test(selfUpdate)
+		return j.Test(selfUpdate, version)
 	case "check":
 		plan, err := j.Check()
 		if err == nil {

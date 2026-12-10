@@ -29,13 +29,13 @@ type Plan struct {
 }
 
 func (p Plan) String() string {
-	message := "Installed: " + p.Installed
+	message := "Installed GitLab: " + p.Installed
 	if p.Next == "" {
-		message += "\nNo newer package on the upgrade path."
+		message += "\nNo GitLab update is available on this upgrade path."
 	} else {
-		message += "\nNext: " + p.Next
+		message += "\nNext GitLab update: " + p.Next
 	}
-	return message + "\nAdvisory: " + p.Advisory + details(p.AdvisoryDetails)
+	return message + "\nSecurity advisory: " + p.Advisory + details(p.AdvisoryDetails)
 }
 
 func details(text string) string {
