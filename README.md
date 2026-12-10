@@ -6,7 +6,7 @@ USM checks for GitLab updates, backs up GitLab, and installs one update at a tim
 
 | I want to… | Run |
 | --- | --- |
-| See my USM version | `usm version` |
+| See my USM version | `usm version` on the host, or `/version` in the Telegram group |
 | Update USM | `sudo usm update` |
 | See GitLab status or a pause reason | `sudo -u usm usm status` |
 | Check for a GitLab update | `sudo -u usm usm check` |

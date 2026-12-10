@@ -113,6 +113,9 @@ func runBot(path string, c *config.Config) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	err := bot.Run(ctx, c, func(ctx context.Context, command, argument string) (string, bot.Confirm, error) {
+		if command == "version" {
+			return "Installed USM version: " + version, nil, nil
+		}
 		current, err := config.Load(path)
 		if err != nil {
 			return "", nil, err

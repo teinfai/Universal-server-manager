@@ -44,7 +44,7 @@ func (b *controller) discord(ctx context.Context, api notify.Discord) error {
 	if app.InteractionsEndpoint != "" {
 		return fmt.Errorf("Discord Interactions Endpoint URL must be blank for USM")
 	}
-	for _, item := range commands {
+	for _, item := range b.commands {
 		definition := &discordgo.ApplicationCommand{
 			Type:        discordgo.ChatApplicationCommand,
 			Name:        item.name,
@@ -81,7 +81,7 @@ func (b *controller) discordInteraction(ctx context.Context, session *discordgo.
 	var name, argument, buttonID string
 	switch data := interaction.Data.(type) {
 	case discordgo.ApplicationCommandInteractionData:
-		if _, ok := findCommand(data.Name); !ok {
+		if _, ok := b.findCommand(data.Name); !ok {
 			return
 		}
 		name = data.Name

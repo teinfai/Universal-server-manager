@@ -56,7 +56,7 @@ func (b *controller) telegram(ctx context.Context, api notify.Telegram) error {
 		return err
 	}
 	var list []map[string]string
-	for _, item := range commands {
+	for _, item := range b.commands {
 		list = append(list, map[string]string{"command": item.name, "description": item.description})
 	}
 	if err := api.Call(startup, "setMyCommands", map[string]any{
@@ -175,7 +175,7 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		}
 		name = command
 	}
-	if _, ok := findCommand(name); !ok {
+	if _, ok := b.findCommand(name); !ok {
 		return
 	}
 	actor := "telegram:" + strconv.FormatInt(message.From.ID, 10)

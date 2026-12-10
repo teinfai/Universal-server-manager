@@ -28,16 +28,6 @@ type command struct {
 	setting     bool
 }
 
-var commands = []command{
-	{"menu", "Menu", "Open the USM menu", false},
-	{"status", "Status", "Show the current GitLab and USM status", false},
-	{"check", "Check now", "Check for a GitLab update now", false},
-	{"upgrade", "Upgrade", "Review and confirm the next GitLab upgrade", false},
-	{"schedule", "Schedule", "View or change the maintenance schedule", true},
-	{"alerts", "Alerts", "View or change alert timing", true},
-	{"window", "Recommend a window", "Find quiet times for GitLab maintenance", false},
-}
-
 const confirmationTTL = 5 * time.Minute
 
 type button struct {
@@ -54,15 +44,25 @@ type confirmation struct {
 }
 
 type controller struct {
-	action  Action
-	sender  notify.Sender
-	workers chan struct{}
-	mu      sync.Mutex
-	pending map[string]confirmation
+	commands []command
+	action   Action
+	sender   notify.Sender
+	workers  chan struct{}
+	mu       sync.Mutex
+	pending  map[string]confirmation
 }
 
 func Run(ctx context.Context, c *config.Config, action Action) error {
 	b := &controller{
+		commands: []command{
+			{"menu", "Menu", "Open the USM menu", false},
+			{"status", "Status", "Show the current GitLab and USM status", false},
+			{"check", "Check now", "Check for a GitLab update now", false},
+			{"upgrade", "Upgrade", "Review and confirm the next GitLab upgrade", false},
+			{"schedule", "Schedule", "View or change the maintenance schedule", true},
+			{"alerts", "Alerts", "View or change alert timing", true},
+			{"window", "Recommend a window", "Find quiet times for GitLab maintenance", false},
+		},
 		action:  action,
 		sender:  notify.FromConfig(c),
 		workers: make(chan struct{}, 4),
@@ -72,6 +72,7 @@ func Run(ctx context.Context, c *config.Config, action Action) error {
 	case "", "none":
 		return nil
 	case "telegram":
+		b.commands = append(b.commands, command{"version", "USM version", "Show the installed USM version", false})
 		return b.telegram(ctx, notify.Telegram{BotToken: c.Telegram.BotToken, ChatID: c.Telegram.ChatID})
 	case "discord":
 		return b.discord(ctx, notify.Discord{BotToken: c.Discord.BotToken, ChannelID: c.Discord.ChannelID})
@@ -93,8 +94,8 @@ func (b *controller) start(work func()) bool {
 	}
 }
 
-func findCommand(name string) (command, bool) {
-	for _, item := range commands {
+func (b *controller) findCommand(name string) (command, bool) {
+	for _, item := range b.commands {
 		if item.name == name {
 			return item, true
 		}
@@ -126,13 +127,13 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 	if ctx.Err() != nil {
 		return
 	}
-	item, ok := findCommand(name)
+	item, ok := b.findCommand(name)
 	if !ok {
 		return
 	}
 	if name == "menu" {
 		var rows [][]button
-		for i, choice := range commands[1:] {
+		for i, choice := range b.commands[1:] {
 			if i%2 == 0 {
 				rows = append(rows, nil)
 			}
