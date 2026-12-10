@@ -198,7 +198,10 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 }
 
 func (b *controller) telegramApproval(ctx context.Context, api notify.Telegram, group, user int64, actor, command, argument, label string, send reply) {
-	checkAdmin := func(ctx context.Context) error {
+	authorize := func(ctx context.Context) error {
+		if command == "self-update" {
+			return nil
+		}
 		var admins []struct {
 			User   telegramUser `json:"user"`
 			Status string       `json:"status"`
@@ -215,7 +218,7 @@ func (b *controller) telegramApproval(ctx context.Context, api notify.Telegram, 
 		}
 		return fmt.Errorf("Only a Telegram group administrator can approve this action.")
 	}
-	if err := checkAdmin(ctx); err != nil {
+	if err := authorize(ctx); err != nil {
 		b.reply(send, chatError(err), nil)
 		return
 	}
@@ -229,7 +232,7 @@ func (b *controller) telegramApproval(ctx context.Context, api notify.Telegram, 
 		return
 	}
 	b.offerConfirmation(actor, text, label, func(ctx context.Context, actor string) (string, error) {
-		if err := checkAdmin(ctx); err != nil {
+		if err := authorize(ctx); err != nil {
 			return "", err
 		}
 		return apply(ctx, actor)
