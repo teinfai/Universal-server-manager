@@ -6,9 +6,10 @@ USM checks for GitLab updates, backs up GitLab, and installs one update at a tim
 
 | I want to… | Run |
 | --- | --- |
-| See my USM version | `usm version` on the host, or `/version` in the Telegram group |
-| Check for a USM update | `/usm_check` in the Telegram group |
+| See my installed USM version on the host | `usm version` |
+| See the installed and latest USM versions in Telegram | `/usm_check` |
 | Update USM | `/usm_update` in Telegram (group admin), or `sudo usm update` on the host |
+| Set up the group's daily summary | In Telegram, open `/help` and tap **Set up a daily summary**. Choose a time or send `/alerts 07:30`, then confirm. |
 | See GitLab status or a pause reason | `sudo -u usm usm status` |
 | Check for a GitLab update | `sudo -u usm usm check` |
 

@@ -66,13 +66,14 @@ func planSettings(c *config.Config, command string, args []string) (string, sett
 				return "", nil, err
 			}
 		}
-		digest := settings.Digest
-		if digest == "" {
-			digest = "off"
+		message := fmt.Sprintf("Daily summary at %s (%s).", settings.Digest, c.Schedule.Timezone)
+		if settings.Digest == "" {
+			message = fmt.Sprintf("Daily summary is off. Times use %s.", c.Schedule.Timezone)
 		}
-		message := fmt.Sprintf("Alerts: %s. Routine digest: %s (%s).", c.Alerts.Provider, digest, c.Schedule.Timezone)
-		if c.Alerts.Provider != "none" {
-			message += " Critical advisories and upgrade results are sent when they occur."
+		if c.Alerts.Provider == "none" {
+			message = "Alert delivery is off. " + message
+		} else {
+			message += fmt.Sprintf(" Critical warnings and upgrade results go to %s as they happen.", c.Alerts.Provider)
 		}
 		return message, edit, settings.Validate()
 	case "retention":
@@ -113,9 +114,6 @@ func runBot(path string, c *config.Config) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	err := bot.Run(ctx, c, func(ctx context.Context, command, argument string) (string, bot.Confirm, error) {
-		if command == "version" {
-			return "Installed USM version: " + version, nil, nil
-		}
 		current, err := config.Load(path)
 		if err != nil {
 			return "", nil, err
@@ -126,7 +124,7 @@ func runBot(path string, c *config.Config) error {
 		case "usm_check":
 			latest, err := latestUSM(ctx, "")
 			if err != nil {
-				return "", nil, err
+				return "", nil, fmt.Errorf("Installed USM: %s\nCould not check the latest release: %w", version, err)
 			}
 			return usmReleaseStatus(latest), nil, nil
 		case "self-update":
@@ -185,8 +183,8 @@ func runBot(path string, c *config.Config) error {
 			if edit == nil {
 				if command == "schedule" {
 					text += "\nTo change it, supply check minutes, start, end, and check or auto. Example: 240 02:00 04:30 auto."
-				} else {
-					text += "\nTo change the digest, supply a local time like 09:00 or off."
+				} else if current.Alerts.Provider == "discord" {
+					text += "\nTo change the daily summary, enter a time like 09:00 or off in settings."
 				}
 				return text, nil, nil
 			}

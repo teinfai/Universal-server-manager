@@ -73,8 +73,8 @@ func Run(ctx context.Context, c *config.Config, action Action) error {
 		return nil
 	case "telegram":
 		b.commands = append(b.commands,
-			command{"version", "USM version", "Show the installed USM version", false},
-			command{"usm_check", "Check USM", "Check for a new USM release", false},
+			command{"help", "Help", "Get help and set up alerts", false},
+			command{"usm_check", "Check USM", "Show the installed and latest USM versions", false},
 			command{"usm_update", "Update USM", "Review and confirm a USM update", false},
 		)
 		return b.telegram(ctx, notify.Telegram{BotToken: c.Telegram.BotToken, ChatID: c.Telegram.ChatID})
@@ -156,6 +156,13 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 		b.reply(send, "This command does not take any arguments.", nil)
 		return
 	}
+	if name == "help" {
+		b.reply(send, "What would you like to do?", [][]button{
+			{{"Set up a daily summary", "usm:menu:alerts"}},
+			{{"See all commands", "usm:menu:menu"}},
+		})
+		return
+	}
 	text, apply, err := b.action(ctx, name, argument)
 	if errors.Is(err, ErrUpgradePaused) {
 		if strings.HasPrefix(actor, "telegram:") {
@@ -170,6 +177,14 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 		return
 	}
 	if apply == nil {
+		if name == "alerts" && strings.HasPrefix(actor, "telegram:") {
+			b.reply(send, text+"\nChoose a time below, or type your own. For example, /alerts 07:30 sends the group summary at 7:30 AM.", [][]button{
+				{{"9 AM", "usm:alerts:09:00"}, {"6 PM", "usm:alerts:18:00"}},
+				{{"Preview the summary", "usm:menu:status"}},
+				{{"Turn off daily summary", "usm:alerts:off"}},
+			})
+			return
+		}
 		b.reply(send, text, nil)
 		return
 	}
@@ -231,6 +246,10 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 		return
 	}
 	switch operation {
+	case "alerts":
+		if strings.HasPrefix(actor, "telegram:") {
+			b.prepare(ctx, actor, "alerts", value, send)
+		}
 	case "menu":
 		b.prepare(ctx, actor, value, "", send)
 	case "confirm", "cancel":
