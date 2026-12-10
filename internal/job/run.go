@@ -179,11 +179,37 @@ func (j *Job) end(result, detail, message string) int {
 	return 0
 }
 
-func (j *Job) skip(reason string, err error) int {
-	if err != nil {
-		j.logf(err.Error())
+func (j *Job) problem(reason string, cause error) string {
+	var args []string
+	var step *remote.StepExit
+	if cause != nil {
+		j.logf(cause.Error())
+		if reason != "" {
+			reason += ": "
+		}
+		reason += cause.Error()
 	}
-	return j.end("skipped", reason, "Skipped: "+reason+".")
+	if errors.As(cause, &step) {
+		args = []string{step.ID}
+		reason = fmt.Sprintf("The step exited with code %s. Check the GitLab host log /var/log/usm-remote/%s.log for details.", step.Code, step.ID)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	output, err := j.remote.Privileged(ctx, "failure-report", args...)
+	stats := "Disk: unavailable\nRAM: unavailable\nCPU: unavailable"
+	if report := strings.TrimSpace(output); err == nil && report != "" {
+		if line, rest, ok := strings.Cut(report, "\n"); ok && strings.HasPrefix(line, "Reason: ") && step != nil {
+			reason = strings.TrimPrefix(line, "Reason: ")
+			report = rest
+		}
+		stats = report
+	}
+	reason = notify.Clip(j.sender.Redact(strings.Join(strings.Fields(reason), " ")), 500)
+	return "Reason: " + reason + "\nGitLab server at the time\n" + stats
+}
+
+func (j *Job) skip(reason string, err error) int {
+	return j.end("skipped", reason, "GitLab upgrade skipped.\n"+j.problem(reason, err))
 }
 
 func (j *Job) connect() error {
@@ -195,7 +221,6 @@ func (j *Job) fail(action string, cause error) int {
 	if errors.As(cause, &local) {
 		return j.local(cause)
 	}
-	j.logf(cause.Error())
 	var message string
 	switch action {
 	case "Backup":
@@ -209,7 +234,7 @@ func (j *Job) fail(action string, cause error) int {
 	if action == "Restore" {
 		detail = "restore: " + cause.Error()
 	}
-	return j.end("failed", detail, message)
+	return j.end("failed", detail, message+"\n"+j.problem("", cause))
 }
 
 func (j *Job) undo(action string, cause error) int {
@@ -217,7 +242,7 @@ func (j *Job) undo(action string, cause error) int {
 	if errors.As(cause, &local) {
 		return j.local(cause)
 	}
-	j.logf(cause.Error())
+	report := j.problem("", cause)
 	backupTime, err := time.Parse(time.RFC3339, j.state.LastBackup.Time)
 	if err != nil {
 		return j.local(&localError{"state file", err})
@@ -233,17 +258,17 @@ func (j *Job) undo(action string, cause error) int {
 	if checkErr := j.restoreCheck(); checkErr != nil {
 		j.logf(checkErr.Error())
 		message := "Failed at " + action + ". Did not go back: the update may still be running.\nBackup " + backupHHMM + " is safe. Check by hand."
-		return j.end("failed", "restore: "+checkErr.Error(), message)
+		return j.end("failed", "restore: "+checkErr.Error(), message+"\n"+report)
 	}
 	j.state.UpgradePhase = ""
 	if action == "Install" {
 		_, version, err := gitlab.Package(j.remote)
 		if err == nil && version.Full == j.state.LastBackup.Version && j.health() == nil {
 			message := installUnchanged(base)
-			return j.end("failed", message, message)
+			return j.end("failed", message, message+"\n"+report)
 		}
 	}
-	j.progress("Failed at " + action + ". Going back to " + base + ".")
+	j.progress("Failed at " + action + ". Going back to " + base + ".\n" + report)
 	_, restoreErr := j.restoreBackup()
 	message := "Went back to " + base + ". GitLab OK.\nUpdates stopped. When checked: usm resume"
 	detail := message
@@ -256,7 +281,7 @@ func (j *Job) undo(action string, cause error) int {
 		}
 		detail = "restore: " + restoreErr.Error()
 	}
-	return j.end("failed", detail, message)
+	return j.end("failed", detail, "Failed at "+action+". "+message+"\n"+report)
 }
 
 func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline time.Time, retry bool) int {

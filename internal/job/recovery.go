@@ -113,7 +113,7 @@ func (j *Job) blockRetry(err error) int {
 	if saveErr := j.save(); saveErr != nil {
 		return j.local(saveErr)
 	}
-	j.outcome = "Retry stopped before installation: " + err.Error()
+	j.outcome = "Retry stopped before installation.\n" + j.problem("", err)
 	j.logf(j.outcome)
 	return 2
 }

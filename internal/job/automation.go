@@ -216,7 +216,7 @@ func (j *Job) recordCheck(plan Plan, checkErr error) error {
 		j.alert("Critical GitLab advisory\n" + plan.String())
 	}
 	if newCheckFailure {
-		j.alert("GitLab version check failed. See the local log.")
+		j.alert("GitLab version check failed.\n" + j.problem("", checkErr))
 	}
 	return nil
 }
@@ -306,7 +306,7 @@ func (j *Job) nextWindow(start time.Time) time.Time {
 	return wallClock(start.AddDate(0, 0, 1), j.config.Schedule.Start)
 }
 
-func (j *Job) deferUpgrade(reason string, start, end time.Time) int {
+func (j *Job) deferUpgrade(reason string, start, end time.Time, report string) int {
 	now := j.now()
 	next := now.Add(retryInterval)
 	if !next.Before(end) {
@@ -316,6 +316,9 @@ func (j *Job) deferUpgrade(reason string, start, end time.Time) int {
 	message := fmt.Sprintf("Deferred: %s. Next retry: %s.", reason, next.Format(time.RFC3339))
 	if code := j.end("deferred", reason, message); code != 2 {
 		return code
+	}
+	if report != "" {
+		j.alert(report + "\nNext retry: " + next.Format(time.RFC3339))
 	}
 	return 0
 }
@@ -340,6 +343,9 @@ func (j *Job) Run(now bool, usmVersion string) int {
 		code, outcome := j.upgrade(nil, "host")
 		if outcome != "" {
 			fmt.Println(outcome)
+		}
+		if code == 2 && j.outcome != "" {
+			j.alert(outcome)
 		}
 		return code
 	}
@@ -408,11 +414,11 @@ func (j *Job) Run(now bool, usmVersion string) int {
 		return 0
 	}
 	if checkErr != nil {
-		return j.deferUpgrade("version check failed", start, end)
+		return j.deferUpgrade("version check failed", start, end, "")
 	}
 	if code := j.checkInterrupted(); code != 0 {
 		if !j.state.Stopped && code == 2 {
-			return j.deferUpgrade("an earlier operation needs to finish", start, end)
+			return j.deferUpgrade("an earlier operation needs to finish", start, end, j.outcome)
 		}
 		return code
 	}
@@ -425,19 +431,18 @@ func (j *Job) Run(now bool, usmVersion string) int {
 		return 0
 	}
 	if err := j.preflight(); err != nil {
-		j.logf(err.Error())
-		return j.deferUpgrade("GitLab preflight did not pass", start, end)
+		return j.deferUpgrade("GitLab preflight did not pass", start, end, "GitLab upgrade deferred.\n"+j.problem("", err))
 	}
 	if conflict := j.activityConflict(); conflict != "" {
-		return j.deferUpgrade(conflict, start, end)
+		return j.deferUpgrade(conflict, start, end, "")
 	}
 	if !j.now().Before(end) {
-		return j.deferUpgrade("maintenance window closed during preflight", start, end)
+		return j.deferUpgrade("maintenance window closed during preflight", start, end, "")
 	}
 	if code := j.install(p.pkg, p.current, next, start, end, false); code != 2 {
 		return code
 	}
-	return j.deferUpgrade(j.state.LastRun.Detail, start, end)
+	return j.deferUpgrade(j.state.LastRun.Detail, start, end, j.outcome)
 }
 
 func (j *Job) activityConflict() string {
@@ -468,7 +473,7 @@ func (j *Job) checkInterrupted() int {
 	}
 	j.state.Stopped = true
 	j.state.StopReason = "Previous operation was interrupted. Inspect GitLab and the backup before resuming."
-	return j.end("failed", j.state.StopReason, j.state.StopReason)
+	return j.end("failed", j.state.StopReason, "GitLab upgrades paused.\n"+j.problem(j.state.StopReason, nil))
 }
 
 func (j *Job) preflight() error {
@@ -523,7 +528,7 @@ func (j *Job) upgrade(approved *Plan, actor string) (int, string) {
 	if retry {
 		p, err = j.retryPlan(false)
 		if err != nil {
-			return 2, err.Error()
+			return 2, "GitLab retry blocked.\n" + j.problem("", err)
 		}
 	} else {
 		if err := j.connect(); err != nil {

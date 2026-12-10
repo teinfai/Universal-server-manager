@@ -41,6 +41,44 @@ case "$command" in
   services) [[ $# == 0 ]]; exec gitlab-ctl status ;;
   migrations) [[ $# == 0 ]]; exec gitlab-psql -t -A -c 'SELECT count(*) FROM batched_background_migrations WHERE status NOT IN (3, 6);' ;;
   apt-refresh) [[ $# == 0 ]]; exec apt-get update -qq ;;
+  failure-report)
+    [[ $# -le 1 ]] || exit 64
+    if (( $# )); then
+        valid_id "$1" || exit 64
+        file=$logs/$1.log
+        if [[ -f $file && ! -L $file ]]; then
+            tail -c 65536 -- "$file" | awk '
+                /No space left on device|not have enough free space|don.t have enough free space/ { reason="There is not enough disk space." }
+                /Cannot allocate memory|Out of memory/ { reason="The server ran out of memory." }
+                /Could not get lock|Unable to acquire the dpkg frontend lock/ { reason="The package manager is locked." }
+                /Temporary failure resolving/ { reason="The server could not resolve a download host name." }
+                /unmet dependencies|held broken packages/ { reason="APT could not resolve package dependencies." }
+                END { if (reason) print "Reason: " reason }' || true
+        fi
+    fi
+    disk_space() {
+        df -B1 --output=size,avail -- "$2" 2>/dev/null | awk -v label="$1" '
+            NR == 2 && $1 > 0 { printf "%s: %.2f GiB free of %.2f GiB\n", label, $2/1073741824, $1/1073741824; found=1 }
+            END { exit !found }' || echo "$1: unavailable"
+    }
+    disk_space 'Disk (GitLab)' /opt/gitlab
+    if IFS= read -r backup_dir < /etc/usm-backup-dir && [[ $backup_dir == /* ]]; then
+        if [[ $(stat -Lc %d -- "$backup_dir" 2>/dev/null) != "$(stat -Lc %d -- /opt/gitlab 2>/dev/null)" ]]; then
+            disk_space 'Disk (backup)' "$backup_dir"
+        fi
+    fi
+    awk '/^MemTotal:/ { total=$2 } /^MemAvailable:/ { avail=$2 }
+        END { if (total && avail != "") printf "RAM: %.2f GiB available of %.2f GiB\n", avail/1048576, total/1048576
+              else print "RAM: unavailable" }' /proc/meminfo || echo 'RAM: unavailable'
+    cpu_sample() { awk '/^cpu / { for (i=2; i<=9; i++) total+=$i; printf "%.0f %.0f\n", total, $5+$6; exit }' /proc/stat; }
+    if read -r total idle < <(cpu_sample) && sleep 1 && read -r total2 idle2 < <(cpu_sample) &&
+        (( total2 > total && idle2 >= idle && idle2-idle <= total2-total )); then
+        printf 'CPU: %d%% busy\n' "$(( 100 - (100*(idle2-idle) + (total2-total)/2)/(total2-total) ))"
+    else
+        echo 'CPU: unavailable'
+    fi
+    exit 0
+    ;;
   install-space)
     [[ $# == 2 && $1 =~ ^gitlab-(ce|ee)$ && $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+-(ce|ee)\.[0-9]+$ ]] || exit 64
     arch=$(dpkg --print-architecture)

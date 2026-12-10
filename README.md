@@ -29,6 +29,8 @@ Have your GitLab URL, time zone, and backup folder ready. Choose **check only** 
 
 ## If GitLab upgrades are paused
 
+The failure alert shows the reason, free disk space, available RAM, and CPU use on the GitLab server. If USM cannot read a number, it shows **unavailable**.
+
 1. In Telegram, tap **Upgrade** to see the saved reason.
 2. As a group admin, tap **Check again**. USM checks GitLab, the backup, and free space.
 3. If the checks pass, tap **Retry once** within five minutes. A successful update clears the pause. If space is too low, USM keeps the backup and stays paused.
