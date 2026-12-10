@@ -12,6 +12,7 @@ import (
 
 	"github.com/teinfai/Universal-server-manager/internal/config"
 	"github.com/teinfai/Universal-server-manager/internal/notify"
+	"github.com/teinfai/Universal-server-manager/internal/release"
 	"github.com/teinfai/Universal-server-manager/internal/state"
 )
 
@@ -44,6 +45,7 @@ type confirmation struct {
 }
 
 type controller struct {
+	version  string
 	commands []command
 	action   Action
 	sender   notify.Sender
@@ -52,8 +54,9 @@ type controller struct {
 	pending  map[string]confirmation
 }
 
-func Run(ctx context.Context, c *config.Config, action Action) error {
+func Run(ctx context.Context, c *config.Config, version string, action Action) error {
 	b := &controller{
+		version: version,
 		commands: []command{
 			{"menu", "Menu", "Open the USM menu", false},
 			{"status", "Status", "Show the current GitLab and USM status", false},
@@ -161,6 +164,19 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 			{{"Set up a daily summary", "usm:menu:alerts"}},
 			{{"See all commands", "usm:menu:menu"}},
 		})
+		return
+	}
+	if name == "usm_check" {
+		latest, err := release.Latest(ctx)
+		if err != nil {
+			b.reply(send, fmt.Sprintf("Installed USM: %s\nCould not check the latest release: %v", b.version, err), nil)
+			return
+		}
+		var rows [][]button
+		if release.Newer(latest, b.version) {
+			rows = [][]button{{{"Update USM", "usm:self-update:" + latest}}}
+		}
+		b.reply(send, release.Status(b.version, latest), rows)
 		return
 	}
 	text, apply, err := b.action(ctx, name, argument)

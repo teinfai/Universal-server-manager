@@ -31,23 +31,9 @@ func latestUSM(ctx context.Context, expected string) (string, error) {
 		return "", err
 	}
 	if expected != "" && latest != expected {
-		return "", errors.New("The available USM release changed. Run /usm_update again.")
+		return "", errors.New("The available USM release changed. Open Check USM in the menu to review the new version.")
 	}
 	return latest, nil
-}
-
-func usmReleaseStatus(latest string) string {
-	text := fmt.Sprintf("Installed USM: %s\nLatest USM: %s\n", version, latest)
-	switch {
-	case version == latest:
-		return text + "USM is up to date."
-	case release.Newer(latest, version):
-		return text + "Update available. A group admin can run /usm_update."
-	case release.Valid(version):
-		return text + "The installed version is newer than the published release."
-	default:
-		return text + "This build has no release version to compare."
-	}
 }
 
 func selfUpdatePreview(ctx context.Context, path string, c *config.Config, tag string) (string, bot.Confirm, error) {
@@ -59,7 +45,7 @@ func selfUpdatePreview(ctx context.Context, path string, c *config.Config, tag s
 		return "", nil, err
 	}
 	if !canUpdateUSM(tag) {
-		return usmReleaseStatus(tag), nil, nil
+		return release.Status(version, tag), nil, nil
 	}
 	text := fmt.Sprintf("Update USM on %s from %s to %s? The USM bot will restart. GitLab will keep running.", c.ServerName, version, tag)
 	if c.SSH.Host != "localhost" && c.SSH.Host != "127.0.0.1" {

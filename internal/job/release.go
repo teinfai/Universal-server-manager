@@ -69,9 +69,12 @@ func (j *Job) updateReleaseNotice(installed string, discover bool) error {
 	if !release.Newer(tag, installed) || j.state.USMNotice != nil {
 		return nil
 	}
-	request := map[string]any{"chat_id": api.ChatID, "text": fmt.Sprintf("%s: USM %s → %s is available. To install it on the host, run sudo usm update.", j.config.ServerName, installed, tag)}
+	text := fmt.Sprintf("%s: USM %s → %s is available.", j.config.ServerName, installed, tag)
+	request := map[string]any{"chat_id": api.ChatID, "text": text}
 	if strings.HasPrefix(api.ChatID, "-") {
 		request["reply_markup"] = map[string]any{"inline_keyboard": [][]map[string]string{{{"text": "Update USM", "callback_data": "usm:self-update:" + tag}}}}
+	} else {
+		request["text"] = text + " To install it on the host, run sudo usm update."
 	}
 	var message struct {
 		ID int64 `json:"message_id"`

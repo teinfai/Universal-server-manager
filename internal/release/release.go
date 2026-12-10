@@ -34,6 +34,20 @@ func Newer(target, installed string) bool {
 	}) > 0
 }
 
+func Status(installed, latest string) string {
+	text := fmt.Sprintf("Installed USM: %s\nLatest USM: %s\n", installed, latest)
+	switch {
+	case installed == latest:
+		return text + "USM is up to date."
+	case Newer(latest, installed):
+		return text + "Update available."
+	case Valid(installed):
+		return text + "The installed version is newer than the published release."
+	default:
+		return text + "This build has no release version to compare."
+	}
+}
+
 func Latest(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
