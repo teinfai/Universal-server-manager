@@ -4,10 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 )
+
+var ErrMessageGone = errors.New("Telegram message no longer exists")
+var ErrMessageUnchanged = errors.New("Telegram message already updated")
 
 type Telegram struct {
 	BotToken string
@@ -36,6 +41,17 @@ func (t Telegram) Call(ctx context.Context, method string, input, output any) er
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
+		if res.StatusCode == http.StatusBadRequest && (method == "deleteMessage" || method == "editMessageText") {
+			var failure struct{ Description string }
+			if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&failure) == nil {
+				switch {
+				case strings.Contains(failure.Description, "message to delete not found"), strings.Contains(failure.Description, "message to edit not found"):
+					return ErrMessageGone
+				case strings.Contains(failure.Description, "message is not modified"):
+					return ErrMessageUnchanged
+				}
+			}
+		}
 		return fmt.Errorf("Telegram %s HTTP %d", method, res.StatusCode)
 	}
 	var result struct {

@@ -335,7 +335,7 @@ func (j *Job) digest() error {
 	return nil
 }
 
-func (j *Job) Run(now bool) int {
+func (j *Job) Run(now bool, usmVersion string) int {
 	if now {
 		code, outcome := j.upgrade(nil, "host")
 		if outcome != "" {
@@ -364,11 +364,17 @@ func (j *Job) Run(now bool) int {
 			(!j.state.RetryAt.IsZero() && !current.Before(j.state.RetryAt)))
 	digestDue := j.digestDue(current)
 	cleanupDue := j.state.LastLogCleanup != day
-	if !checkDue && !installDue && !digestDue && !cleanupDue {
+	clearNotice := j.noticeInstalled(usmVersion) && j.config.Alerts.Provider == "telegram"
+	if !checkDue && !installDue && !digestDue && !cleanupDue && !clearNotice {
 		return 0
 	}
 	if err := j.openLog(); err != nil {
 		return j.local(err)
+	}
+	if checkDue || clearNotice {
+		if err := j.updateReleaseNotice(usmVersion, checkDue); err != nil {
+			j.logf("USM release notification: " + err.Error())
+		}
 	}
 	if cleanupDue {
 		j.pruneLogs()

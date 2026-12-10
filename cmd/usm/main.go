@@ -11,8 +11,10 @@ import (
 	"github.com/teinfai/Universal-server-manager/internal/remote"
 )
 
-const installURL = "https://raw.githubusercontent.com/teinfai/Universal-server-manager/main/install.sh"
+const installURL = "https://github.com/teinfai/Universal-server-manager/releases/latest/download/install.sh"
 const configPath = "/etc/usm/config.yaml"
+
+var version = "dev"
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: usm run [--now] [--config <path>]")
@@ -25,6 +27,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "       usm alerts [--config <path>] [<digest-HH:MM|off>]")
 	fmt.Fprintln(os.Stderr, "       usm retention [--config <path>] [<days>]")
 	fmt.Fprintln(os.Stderr, "       usm platform")
+	fmt.Fprintln(os.Stderr, "       usm version")
 	fmt.Fprintln(os.Stderr, "       usm os-status|os-check|os-resume [--config <path>]")
 	fmt.Fprintln(os.Stderr, "       usm os-patch [--yes] [--config <path>]")
 	fmt.Fprintln(os.Stderr, "       usm os-schedule [--config <path>] [off|auto <start> <end>]")
@@ -57,6 +60,13 @@ func execute(args []string) int {
 		return 2
 	}
 	command := args[0]
+	if (command == "queue-self-update" || command == "apply-self-update") && len(args) == 3 {
+		return report(selfUpdateWorker(command, args[1], args[2]))
+	}
+	if (command == "version" || command == "--version") && len(args) == 1 {
+		fmt.Println(version)
+		return 0
+	}
 	if command == "platform" && len(args) == 1 {
 		platform, err := remote.LocalPlatform()
 		if err == nil {
@@ -88,7 +98,7 @@ func execute(args []string) int {
 		return installer(command)
 	}
 	switch command {
-	case "run", "status", "resume", "restore", "test", "check", "window", "bot", "setup-info", "schedule", "alerts", "retention",
+	case "run", "status", "resume", "restore", "test", "check", "window", "bot", "setup-info", "verify-helper", "schedule", "alerts", "retention",
 		"os-status", "os-check", "os-patch", "os-resume", "os-schedule":
 	default:
 		usage()
@@ -97,7 +107,10 @@ func execute(args []string) int {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.Usage = usage
 	path := flags.String("config", configPath, "config file")
-	var now, yes bool
+	var now, yes, selfUpdate bool
+	if command == "test" {
+		flags.BoolVar(&selfUpdate, "usm-update", false, "check a USM update")
+	}
 	if command == "run" {
 		flags.BoolVar(&now, "now", false, "ignore date and time guards")
 	}
@@ -133,11 +146,14 @@ func execute(args []string) int {
 		fmt.Println(c.Alerts.Provider)
 		return 0
 	}
+	if command == "verify-helper" {
+		return report(remote.VerifyHelper(c.SSH))
+	}
 	j := job.New(c)
 	defer j.Close()
 	switch command {
 	case "run":
-		code := j.Run(now)
+		code := j.Run(now, version)
 		if !now && code == 0 && c.OSPatch.Enabled {
 			osJob := job.New(c)
 			defer osJob.Close()
@@ -165,7 +181,7 @@ func execute(args []string) int {
 	case "restore":
 		return j.Restore(yes)
 	case "test":
-		return j.Test()
+		return j.Test(selfUpdate)
 	case "check":
 		plan, err := j.Check()
 		if err == nil {

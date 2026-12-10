@@ -75,7 +75,7 @@ func (j *Job) retryPlan(preview bool) (packagePlan, error) {
 	if err := j.checkBackup(backup); err != nil {
 		return p, err
 	}
-	if err := gitlab.Disk(j.remote, dir, false); err != nil {
+	if err := gitlab.Disk(j.remote, dir); err != nil {
 		return p, fmt.Errorf("fresh backup space with the recovery copy kept: %w", err)
 	}
 	if err := j.installSpace(p.pkg, p.Next); err != nil {

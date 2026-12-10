@@ -1,0 +1,131 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/teinfai/Universal-server-manager/internal/bot"
+	"github.com/teinfai/Universal-server-manager/internal/config"
+	"github.com/teinfai/Universal-server-manager/internal/notify"
+	"github.com/teinfai/Universal-server-manager/internal/release"
+)
+
+func checkSelfUpdate(ctx context.Context, from, target string) error {
+	_, pendingErr := os.Stat("/etc/usm/.install-pending")
+	repair := target == from && release.Valid(target) && pendingErr == nil
+	if from != version || (!release.Newer(target, from) && !repair) {
+		return errors.New("The installed USM version has changed or is already current.")
+	}
+	latest, err := release.Latest(ctx)
+	if err != nil {
+		return err
+	}
+	if latest != target {
+		return errors.New("The available USM release changed. Wait for the next release notice.")
+	}
+	return nil
+}
+
+func selfUpdatePreview(ctx context.Context, path string, c *config.Config, tag string) (string, bot.Confirm, error) {
+	if path != configPath || c.Alerts.Provider != "telegram" {
+		return "", nil, errors.New("Use the configured Telegram bot on the USM controller.")
+	}
+	if err := checkSelfUpdate(ctx, version, tag); err != nil {
+		return "", nil, err
+	}
+	text := fmt.Sprintf("Update USM on %s from %s to %s? The USM bot will restart. GitLab will keep running.", c.ServerName, version, tag)
+	if c.SSH.Host != "localhost" && c.SSH.Host != "127.0.0.1" {
+		text += fmt.Sprintf("\nFirst install the matching helper on the GitLab host:\ncurl -fsSL %s/download/%s/install.sh | sudo bash -s -- --install-helper %s %s", release.Downloads, tag, c.SSH.User, c.GitLab.BackupDir)
+	}
+	return text, func(ctx context.Context, actor string) (string, error) {
+		current, err := config.Load(path)
+		if err != nil {
+			return "", err
+		}
+		if c.Telegram != current.Telegram || current.Alerts.Provider != "telegram" || current.SSH != c.SSH || current.GitLab != c.GitLab || current.ServerName != c.ServerName {
+			return "", errors.New("USM settings changed. Request a new preview.")
+		}
+		cmd := exec.CommandContext(ctx, "sudo", "-n", "--", "/usr/local/bin/usm", "queue-self-update", version, tag)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("Could not start the USM update: %s (%w)", out, err)
+		}
+		fmt.Fprintf(os.Stderr, "USM update %s to %s confirmed by %s\n", version, tag, actor)
+		return "USM update queued for " + tag + ".", nil
+	}, nil
+}
+
+func selfUpdateWorker(command, from, target string) error {
+	if os.Geteuid() != 0 {
+		return errors.New("USM update worker requires root")
+	}
+	if !release.Valid(from) || !release.Valid(target) {
+		return errors.New("Invalid USM release tag")
+	}
+	c, err := config.Load(configPath)
+	if err != nil {
+		return err
+	}
+	if c.Alerts.Provider != "telegram" || !strings.HasPrefix(c.Telegram.ChatID, "-") {
+		return errors.New("A Telegram group is required")
+	}
+	err = checkSelfUpdate(context.Background(), from, target)
+	if command == "queue-self-update" {
+		if err != nil {
+			return err
+		}
+		cmd := exec.Command("/usr/bin/systemd-run", "--collect", "--unit=usm-self-update", "/usr/local/bin/usm", "apply-self-update", from, target)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run()
+	}
+	if err == nil {
+		err = installConfirmedRelease(target)
+	}
+	if err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if sendErr := notify.FromConfig(c).Send(ctx, c.ServerName+": USM update to "+target+" did not finish. See journalctl -u usm-self-update."); sendErr != nil {
+			fmt.Fprintln(os.Stderr, sendErr)
+		}
+	}
+	return err
+}
+
+func installConfirmedRelease(target string) error {
+	dir, err := os.MkdirTemp("", "usm-release-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	script := filepath.Join(dir, "install.sh")
+	for _, file := range []string{"SHA256SUMS", "install.sh"} {
+		download := exec.Command("/usr/bin/curl", "--proto", "=https", "--proto-redir", "=https", "-fsSL", "--max-time", "60", "-o", filepath.Join(dir, file), release.Downloads+"/download/"+target+"/"+file)
+		download.Stderr = os.Stderr
+		if err := download.Run(); err != nil {
+			return err
+		}
+	}
+	manifest, err := os.ReadFile(filepath.Join(dir, "SHA256SUMS"))
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(script)
+	if err != nil {
+		return err
+	}
+	expected := fmt.Sprintf("%x  install.sh", sha256.Sum256(data))
+	if !strings.Contains("\n"+string(manifest)+"\n", "\n"+expected+"\n") {
+		return errors.New("USM installer checksum did not match")
+	}
+	cmd := exec.Command("/bin/bash", script, "--update")
+	cmd.Env = append(os.Environ(), "USM_CONFIRMED_FROM="+version, "USM_CONFIRMED_TARGET="+target)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
+}

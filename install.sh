@@ -120,9 +120,49 @@ cleanup() {
 }
 trap cleanup EXIT
 
-release_url=https://github.com/teinfai/Universal-server-manager/releases/latest/download
+releases=https://github.com/teinfai/Universal-server-manager/releases
+install_pending=/etc/usm/.install-pending
+release_tag=${USM_INSTALL_RELEASE:-}
+version_pattern='^v[0-9]+\.[0-9]+\.[0-9]+$'
+if [[ -z $release_tag ]]; then
+    location=$(curl -fsSI --max-time 30 -o /dev/null -w '%{redirect_url}' "$releases/latest")
+    tag=${location#"$releases/tag/"}
+    if [[ $location != "$releases/tag/$tag" || ! $tag =~ $version_pattern ]]; then
+        printf 'Cannot find the latest USM release.\n' >&2
+        exit 1
+    fi
+    curl -fsSL "https://raw.githubusercontent.com/teinfai/Universal-server-manager/$tag/install.sh" -o "$download_dir/install.sh"
+    USM_INSTALL_RELEASE="$tag" /bin/bash "$download_dir/install.sh" "$@"
+    exit
+fi
+[[ $release_tag =~ $version_pattern ]] || { printf 'Invalid USM release tag.\n' >&2; exit 1; }
+release_url=$releases/download/$release_tag
+
+download_checksums() {
+    [[ -s $download_dir/SHA256SUMS ]] || curl -fsSL --max-time 30 "$release_url/SHA256SUMS" -o "$download_dir/SHA256SUMS"
+}
+
+skip_current_update() {
+    [[ $mode == --update && -x /usr/local/bin/usm ]] || return 1
+    local installed digest
+    if installed=$(/usr/local/bin/usm version 2>/dev/null) && [[ $installed =~ $version_pattern ]]; then
+        if [[ $installed != "$release_tag" ]]; then
+            printf '%s\n' "$release_tag" "$installed" | LC_ALL=C sort -VC || return 1
+            printf 'Installed USM %s is newer than %s. Skipping update.\n' "$installed" "$release_tag"
+            return 0
+        fi
+    else
+        download_checksums || exit 1
+        digest=$(sha256sum /usr/local/bin/usm) || exit 1
+        grep -Fxq -- "${digest%% *}  usm-linux-$arch" "$download_dir/SHA256SUMS" || return 1
+    fi
+    [[ ! -e $install_pending ]] || return 1
+    printf 'USM %s is already up to date.\n' "$release_tag"
+}
+
+if skip_current_update; then exit 0; fi
+download_checksums
 curl -fsSL "$release_url/usm-linux-$arch" -o "$download_dir/usm-linux-$arch"
-curl -fsSL "$release_url/SHA256SUMS" -o "$download_dir/SHA256SUMS"
 if ! (
     cd "$download_dir" || exit 1
     grep " usm-linux-$arch\$" SHA256SUMS | sha256sum -c -
@@ -133,6 +173,10 @@ fi
 binary=$download_dir/usm-linux-$arch
 chmod 0755 "$binary"
 chmod 0755 "$download_dir"
+if [[ $("$binary" version) != "$release_tag" ]]; then
+    printf 'Downloaded USM version does not match %s.\n' "$release_tag" >&2
+    exit 1
+fi
 if [[ $mode == --install-helper ]]; then
     "$binary" install-helper "$2" "$3"
     exit
@@ -170,9 +214,16 @@ if [[ -z ${USM_INSTALL_LOCK[0]:-} ]] || ! IFS= read -r -u "${USM_INSTALL_LOCK[0]
     printf 'USM is running. Wait for the job to finish before changing the installation.\n'
     exit 1
 fi
+if skip_current_update; then exit 0; fi
 
 keep_settings=false
 config_path=/etc/usm/config.yaml
+if [[ -n ${USM_CONFIRMED_TARGET:-} ]]; then
+    if [[ $mode != --update || $release_tag != "$USM_CONFIRMED_TARGET" || ! -f $config_path || $(/usr/local/bin/usm version) != "${USM_CONFIRMED_FROM:-}" ]]; then
+        printf 'USM installation changed. Request a new Telegram preview.\n' >&2
+        exit 1
+    fi
+fi
 if [[ -e /etc/usm/config.yaml ]]; then
     [[ ! -L /etc/usm/config.yaml ]] || exit 1
     chown root:usm /etc/usm/config.yaml
@@ -347,13 +398,17 @@ if [[ $ssh_host == 127.0.0.1 || $ssh_host == localhost ]]; then
     done
     helper_snapshot=true
     "$binary" install-helper "$ssh_user" "$backup_dir"
+elif [[ -n ${USM_CONFIRMED_TARGET:-} ]]; then
+    runuser -u usm -- "$binary" verify-helper --config "$config_path"
 else
     printf 'Provision the matching USM helper on the GitLab server:\n'
-    printf 'curl -fsSL https://raw.githubusercontent.com/teinfai/Universal-server-manager/main/install.sh | sudo bash -s -- --install-helper %q %q\n' "$ssh_user" "$backup_dir"
+    printf 'curl -fsSL %s/install.sh | sudo bash -s -- --install-helper %q %q\n' "$release_url" "$ssh_user" "$backup_dir"
     ask 'Press Enter when the helper is ready' '' '^$'
 fi
 
-if ! runuser -u usm -- "$binary" test --config "$config_path"; then
+test_args=(test --config "$config_path")
+if [[ $mode == --update ]]; then test_args+=(--usm-update); fi
+if ! runuser -u usm -- "$binary" "${test_args[@]}"; then
     printf 'Fix the items above, then run the install line again.\n'
     exit 1
 fi
@@ -377,6 +432,7 @@ if [[ $keep_settings == false ]]; then
     mv -fT -- "$config_candidate" /etc/usm/config.yaml
     rm -f -- /var/lib/usm/settings.json
 fi
+: > "$install_pending"
 mv -fT -- "$binary_candidate" /usr/local/bin/usm
 helper_snapshot=false
 
@@ -425,6 +481,13 @@ EOF
 chmod 0644 /etc/systemd/system/usm-bot.service
 systemctl daemon-reload
 
+if [[ $provider == telegram ]]; then
+    printf '%s\n' 'usm ALL=(root) NOPASSWD: /usr/local/bin/usm queue-self-update *' > "$download_dir/self-update-rule"
+    visudo -cf "$download_dir/self-update-rule"
+    install -o root -g root -m 0440 "$download_dir/self-update-rule" /etc/sudoers.d/usm-self-update
+else
+    rm -f -- /etc/sudoers.d/usm-self-update
+fi
 if [[ $provider == none ]]; then
     systemctl disable --now usm-bot.service
 else
@@ -434,6 +497,7 @@ fi
 
 systemctl enable usm.timer
 systemctl restart usm.timer
+rm -f -- "$install_pending"
 printf '\n' >&"${USM_INSTALL_LOCK[1]}"
 printf 'Installed. Review the maintenance schedule with sudo -u usm usm schedule.\n'
 printf 'View the GitLab host OS and OS patch schedule with sudo -u usm usm os-status.\n'

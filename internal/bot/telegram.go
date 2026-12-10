@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/teinfai/Universal-server-manager/internal/notify"
+	"github.com/teinfai/Universal-server-manager/internal/release"
 )
 
 type telegramUser struct {
@@ -144,7 +145,11 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		if !b.start(func() {
 			answer("")
 			if callback.Data == "usm:recheck:upgrade" {
-				b.telegramRetry(ctx, api, group, callback.From.ID, actor, send)
+				b.telegramApproval(ctx, api, group, callback.From.ID, actor, "retry", "", "Retry once", send)
+				return
+			}
+			if tag, ok := strings.CutPrefix(callback.Data, "usm:self-update:"); ok && release.Valid(tag) {
+				b.telegramApproval(ctx, api, group, callback.From.ID, actor, "self-update", tag, "Confirm USM update", send)
 				return
 			}
 			b.button(ctx, actor, callback.Data, send, send)
@@ -179,7 +184,7 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 	}
 }
 
-func (b *controller) telegramRetry(ctx context.Context, api notify.Telegram, group, user int64, actor string, send reply) {
+func (b *controller) telegramApproval(ctx context.Context, api notify.Telegram, group, user int64, actor, command, argument, label string, send reply) {
 	checkAdmin := func(ctx context.Context) error {
 		var admins []struct {
 			User   telegramUser `json:"user"`
@@ -195,13 +200,13 @@ func (b *controller) telegramRetry(ctx context.Context, api notify.Telegram, gro
 				return nil
 			}
 		}
-		return fmt.Errorf("Only a Telegram group administrator can retry a paused GitLab upgrade.")
+		return fmt.Errorf("Only a Telegram group administrator can approve this action.")
 	}
 	if err := checkAdmin(ctx); err != nil {
 		b.reply(send, chatError(err), nil)
 		return
 	}
-	text, apply, err := b.action(ctx, "retry", "")
+	text, apply, err := b.action(ctx, command, argument)
 	if err != nil {
 		b.reply(send, chatError(err), nil)
 		return
@@ -210,7 +215,7 @@ func (b *controller) telegramRetry(ctx context.Context, api notify.Telegram, gro
 		b.reply(send, text, nil)
 		return
 	}
-	b.offerConfirmation(actor, text, "Retry once", func(ctx context.Context, actor string) (string, error) {
+	b.offerConfirmation(actor, text, label, func(ctx context.Context, actor string) (string, error) {
 		if err := checkAdmin(ctx); err != nil {
 			return "", err
 		}

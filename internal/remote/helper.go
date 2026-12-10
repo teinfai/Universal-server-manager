@@ -2,6 +2,8 @@ package remote
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"embed"
 	"errors"
 	"fmt"
@@ -10,12 +12,38 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/teinfai/Universal-server-manager/internal/config"
 )
 
 //go:embed usm-step.sh activity.sh os-maintenance.sh
 var helperFiles embed.FS
+
+func VerifyHelper(ssh config.SSH) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client := Client{Config: ssh}
+	defer client.Close()
+	if err := client.Connect(ctx); err != nil {
+		return err
+	}
+	for source, target := range map[string]string{"usm-step.sh": "usm-step.sh", "activity.sh": "usm-activity.sh", "os-maintenance.sh": "usm-os.sh"} {
+		data, err := helperFiles.ReadFile(source)
+		if err != nil {
+			return err
+		}
+		path := "/usr/local/sbin/" + target
+		out, err := client.Exec(ctx, "sha256sum "+path)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(out) != fmt.Sprintf("%x  %s", sha256.Sum256(data), path) {
+			return errors.New("install the matching helper on the GitLab host before confirming")
+		}
+	}
+	return nil
+}
 
 func LocalPlatform() (string, error) {
 	script, err := helperFiles.ReadFile("os-maintenance.sh")

@@ -385,7 +385,7 @@ func USMBackupEntries(r *remote.Client, dir string) ([]string, error) {
 	return entries, nil
 }
 
-func Disk(r *remote.Client, dir string, reclaimOld bool) error {
+func Disk(r *remote.Client, dir string) error {
 	if err := config.Validate("backup dir", dir); err != nil {
 		return err
 	}
@@ -423,19 +423,6 @@ func Disk(r *remote.Client, dir string, reclaimOld bool) error {
 	}
 	if used.Sign() < 0 {
 		return errors.New("backup size exceeds GitLab size")
-	}
-	if reclaimOld {
-		entries, err := USMBackupEntries(r, dir)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			entrySize, err := size(entry)
-			if err != nil {
-				return err
-			}
-			free.Add(free, entrySize)
-		}
 	}
 	if free.Cmp(used) <= 0 {
 		return &LowDisk{Need: used, Free: free}

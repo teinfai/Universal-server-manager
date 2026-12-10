@@ -99,7 +99,7 @@ func (c *Client) Run(ctx context.Context, command string, input io.Reader) (resu
 	}
 	result.Exit = -1
 	defer func() {
-		if err != nil {
+		if err != nil && c.Logf != nil {
 			c.Logf(fmt.Sprintf("SSH command failed (exit %d): %s", result.Exit, err))
 		}
 	}()

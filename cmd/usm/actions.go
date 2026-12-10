@@ -112,7 +112,7 @@ func runBot(path string, c *config.Config) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	err := bot.Run(ctx, c, func(_ context.Context, command, argument string) (string, bot.Confirm, error) {
+	err := bot.Run(ctx, c, func(ctx context.Context, command, argument string) (string, bot.Confirm, error) {
 		current, err := config.Load(path)
 		if err != nil {
 			return "", nil, err
@@ -120,6 +120,11 @@ func runBot(path string, c *config.Config) error {
 		j := job.New(current)
 		defer j.Close()
 		switch command {
+		case "self-update":
+			if current.Telegram != c.Telegram {
+				return "", nil, errors.New("Telegram settings changed. Restart the bot.")
+			}
+			return selfUpdatePreview(ctx, path, current, argument)
 		case "status":
 			text, err := j.StatusText()
 			return text, nil, err

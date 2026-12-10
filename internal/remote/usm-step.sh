@@ -32,7 +32,8 @@ backup_ready() {
     [[ -n $(find "$data/db" -type f -size +0c -print -quit) ]] || return 1
     [[ -d $data-etc && ! -L $data-etc && -f $etc_tar && -s $etc_tar && ! -L $etc_tar ]] || return 1
     read -r owner mode < <(stat -c '%u %a' -- "$etc_tar") || return 1
-    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 ))
+    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 )) || return 1
+    tar -tf "$etc_tar" | awk 'NF { found=1 } END { exit !found }'
 }
 
 case "$command" in

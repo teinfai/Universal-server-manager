@@ -69,7 +69,7 @@ func uninstall() error {
 			}
 		}
 	}
-	paths := []string{"/etc/systemd/system/usm.timer", "/etc/systemd/system/usm.service", "/etc/systemd/system/usm-bot.service", "/usr/local/bin/usm"}
+	paths := []string{"/etc/systemd/system/usm.timer", "/etc/systemd/system/usm.service", "/etc/systemd/system/usm-bot.service", "/etc/sudoers.d/usm-self-update", "/usr/local/bin/usm", "/etc/usm/.install-pending"}
 	if local {
 		if c.SSH.User == "usm" {
 			executable, err := os.Executable()

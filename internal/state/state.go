@@ -37,25 +37,32 @@ type Check struct {
 }
 
 type State struct {
-	Stopped         bool      `json:"stopped"`
-	StopReason      string    `json:"stop_reason"`
-	LastBackup      Backup    `json:"last_backup"`
-	LastRun         Run       `json:"last_run"`
-	ActiveStep      string    `json:"active_step"`
-	LastInstallDate string    `json:"last_install_date"`
-	LastCheck       Check     `json:"last_check"`
-	LastWindowCheck string    `json:"last_window_check,omitempty"`
-	RetryAt         time.Time `json:"retry_at,omitzero"`
-	LastDigestDate  string    `json:"last_digest_date,omitempty"`
-	LastCritical    string    `json:"last_critical,omitempty"`
-	LastLogCleanup  string    `json:"last_log_cleanup,omitempty"`
-	UpgradePhase    string    `json:"upgrade_phase,omitempty"`
-	OSPaused        bool      `json:"os_paused,omitempty"`
-	OSInProgress    bool      `json:"os_in_progress,omitempty"`
-	OSLastWindow    string    `json:"os_last_window,omitempty"`
-	OSRetryWindow   string    `json:"os_retry_window,omitempty"`
-	OSRetryAt       time.Time `json:"os_retry_at,omitzero"`
-	LastOSRun       Run       `json:"last_os_run"`
+	USMNotice       *ReleaseNotice `json:"usm_notice,omitempty"`
+	Stopped         bool           `json:"stopped"`
+	StopReason      string         `json:"stop_reason"`
+	LastBackup      Backup         `json:"last_backup"`
+	LastRun         Run            `json:"last_run"`
+	ActiveStep      string         `json:"active_step"`
+	LastInstallDate string         `json:"last_install_date"`
+	LastCheck       Check          `json:"last_check"`
+	LastWindowCheck string         `json:"last_window_check,omitempty"`
+	RetryAt         time.Time      `json:"retry_at,omitzero"`
+	LastDigestDate  string         `json:"last_digest_date,omitempty"`
+	LastCritical    string         `json:"last_critical,omitempty"`
+	LastLogCleanup  string         `json:"last_log_cleanup,omitempty"`
+	UpgradePhase    string         `json:"upgrade_phase,omitempty"`
+	OSPaused        bool           `json:"os_paused,omitempty"`
+	OSInProgress    bool           `json:"os_in_progress,omitempty"`
+	OSLastWindow    string         `json:"os_last_window,omitempty"`
+	OSRetryWindow   string         `json:"os_retry_window,omitempty"`
+	OSRetryAt       time.Time      `json:"os_retry_at,omitzero"`
+	LastOSRun       Run            `json:"last_os_run"`
+}
+
+type ReleaseNotice struct {
+	Tag       string `json:"tag"`
+	Chat      string `json:"chat"`
+	MessageID int64  `json:"message_id"`
 }
 
 var ErrLocked = errors.New("lock already held")
