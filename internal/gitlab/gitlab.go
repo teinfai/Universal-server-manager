@@ -184,6 +184,34 @@ func Installed(r *remote.Client, pkg string, version Version) error {
 	return nil
 }
 
+func InstallProgress(ctx context.Context, r *remote.Client, pkg string, current, next Version) string {
+	const waiting = "The installer is running. Waiting for the new version to be confirmed."
+	if config.Validate("package", pkg) != nil {
+		return waiting
+	}
+	output, err := r.Exec(ctx, "dpkg-query -W -f='${db:Status-Status} ${Version}' "+pkg)
+	status, version, ok := strings.Cut(output, " ")
+	if err != nil || !ok {
+		return waiting
+	}
+	if status == "installed" && version == current.Full {
+		return "The installer is running. The server still lists " + current.Full + " as installed."
+	}
+	if version != next.Full {
+		return waiting
+	}
+	switch status {
+	case "unpacked":
+		return "The new files are unpacked. Setup is next."
+	case "half-configured":
+		return "The new files are in place. GitLab setup has started."
+	case "installed":
+		return "The new package is installed. Waiting for the installer to finish."
+	default:
+		return waiting
+	}
+}
+
 func Services(r *remote.Client) error {
 	output, err := r.Privileged(context.Background(), "services")
 	if err != nil {
@@ -385,13 +413,13 @@ func USMBackupEntries(r *remote.Client, dir string) ([]string, error) {
 	return entries, nil
 }
 
-func Disk(r *remote.Client, dir string) error {
+func backupFree(ctx context.Context, r *remote.Client, dir string) (*big.Int, error) {
 	if err := config.Validate("backup dir", dir); err != nil {
-		return err
+		return nil, err
 	}
-	output, err := r.Privileged(context.Background(), "backup-free", dir)
+	output, err := r.Privileged(ctx, "backup-free", dir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	last := ""
 	for _, line := range strings.Split(output, "\n") {
@@ -399,11 +427,23 @@ func Disk(r *remote.Client, dir string) error {
 			last = strings.TrimSpace(line)
 		}
 	}
-	free, err := byteCount(last)
+	return byteCount(last)
+}
+
+func BackupProgress(ctx context.Context, r *remote.Client, dir string) string {
+	free, err := backupFree(ctx, r, dir)
+	if err != nil {
+		return "The backup is running. Waiting for it to finish before checking the files."
+	}
+	return "The backup is running. " + gb(free) + " GiB free on disk."
+}
+
+func Disk(r *remote.Client, dir string) error {
+	free, err := backupFree(context.Background(), r, dir)
 	if err != nil {
 		return err
 	}
-	output, err = r.Privileged(context.Background(), "backup-size", dir, "included")
+	output, err := r.Privileged(context.Background(), "backup-size", dir, "included")
 	if err != nil {
 		return err
 	}

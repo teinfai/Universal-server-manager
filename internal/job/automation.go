@@ -504,6 +504,8 @@ func (j *Job) Upgrade(plan Plan, actor string) (int, string) {
 			return 2, "No exact next version was approved."
 		}
 	}
+	j.botRun = true
+	defer func() { j.botRun = false }()
 	return j.upgrade(&plan, actor)
 }
 

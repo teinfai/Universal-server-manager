@@ -54,6 +54,8 @@ Use `/status`, `/check`, `/window`, `/upgrade`, `/schedule`, or `/alerts`. The p
 
 Alerts are optional. With alerts enabled, the daily summary defaults to 09:00 local time. Critical alerts and update results are sent as they happen. Failed deliveries are logged.
 
+USM announces the backup, installation and final checks during a GitLab upgrade. If a step takes over two minutes, USM posts an update with elapsed time and details such as free disk space or what the installer has finished. Telegram refreshes that same message about every two minutes. Discord gets one update per long step.
+
 </details>
 
 <details>

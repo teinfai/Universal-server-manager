@@ -214,7 +214,7 @@ func (j *Job) RunOS(manual bool) int {
 	if !manual {
 		deadline = strconv.FormatInt(end.Unix(), 10)
 	}
-	err = j.remote.Step("os-patch", []string{deadline}, j.config.Location, j.saveActive)
+	err = j.remote.Step("os-patch", []string{deadline}, j.config.Location, j.saveActive, nil)
 	j.state.OSInProgress = j.state.ActiveStep != ""
 	var stepExit *remote.StepExit
 	if !manual && errors.As(err, &stepExit) && stepExit.Code == "75" {

@@ -70,8 +70,28 @@ func (t Telegram) Call(ctx context.Context, method string, input, output any) er
 }
 
 func (t Telegram) Send(ctx context.Context, text string) error {
-	return t.Call(ctx, "sendMessage", map[string]string{
-		"chat_id": t.ChatID,
-		"text":    Clip(text, 4096),
-	}, nil)
+	_, err := t.Update(ctx, 0, text)
+	return err
+}
+
+func (t Telegram) Update(ctx context.Context, id int64, text string) (int64, error) {
+	request := map[string]any{"chat_id": t.ChatID, "text": Clip(text, 4096)}
+	if id > 0 {
+		request["message_id"] = id
+		err := t.Call(ctx, "editMessageText", request, nil)
+		if errors.Is(err, ErrMessageUnchanged) {
+			return id, nil
+		}
+		if !errors.Is(err, ErrMessageGone) {
+			return id, err
+		}
+		delete(request, "message_id")
+	}
+	var message struct {
+		ID int64 `json:"message_id"`
+	}
+	if err := t.Call(ctx, "sendMessage", request, &message); err != nil {
+		return 0, err
+	}
+	return message.ID, nil
 }

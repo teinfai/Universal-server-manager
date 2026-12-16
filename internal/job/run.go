@@ -24,10 +24,15 @@ type Job struct {
 	sender  notify.Sender
 	log     *os.File
 	runID   string
-	alerts  chan string
+	alerts  chan alert
 	sent    chan struct{}
 	cancel  context.CancelFunc
 	outcome string
+	botRun  bool
+}
+
+type alert struct {
+	text, topic string
 }
 
 type localError struct {
@@ -57,39 +62,66 @@ func (j *Job) logf(text string) {
 }
 
 func (j *Job) progress(text string) {
+	j.updateProgress("", text)
+}
+
+func (j *Job) updateProgress(topic, text string) {
 	j.logf(text)
-	j.alert(text)
+	j.enqueue(alert{text: text, topic: topic})
 }
 
 func (j *Job) alert(text string) {
+	j.enqueue(alert{text: text})
+}
+
+func (j *Job) enqueue(message alert) {
 	if j.config.Alerts.Provider == "none" || j.config.Alerts.Provider == "" {
 		return
 	}
 	if j.alerts == nil {
 		var ctx context.Context
 		ctx, j.cancel = context.WithCancel(context.Background())
-		j.alerts = make(chan string, 8)
+		j.alerts = make(chan alert, 8)
 		j.sent = make(chan struct{})
-		go func() {
-			defer close(j.sent)
-			for message := range j.alerts {
-				if ctx.Err() != nil {
-					j.logf(fmt.Sprintf("Alert delivery skipped: %d queued messages remain after shutdown", 1+len(j.alerts)))
-					return
-				}
-				request, cancel := context.WithTimeout(ctx, 3*time.Second)
-				err := j.sender.Send(request, message)
-				cancel()
-				if err != nil {
-					j.logf("Alert delivery failed: " + err.Error())
-				}
-			}
-		}()
+		go j.sendAlerts(ctx)
 	}
+	message.text = j.sender.Redact(j.config.ServerName + ": " + message.text)
 	select {
-	case j.alerts <- j.sender.Redact(j.config.ServerName + ": " + text):
+	case j.alerts <- message:
 	default:
 		j.logf("Alert delivery skipped: queue full")
+	}
+}
+
+func (j *Job) sendAlerts(ctx context.Context) {
+	defer close(j.sent)
+	api := notify.Telegram{BotToken: j.config.Telegram.BotToken, ChatID: j.config.Telegram.ChatID}
+	var topic string
+	var id int64
+	for message := range j.alerts {
+		if ctx.Err() != nil {
+			j.logf(fmt.Sprintf("Alert delivery skipped: %d queued messages remain after shutdown", 1+len(j.alerts)))
+			return
+		}
+		request, cancel := context.WithTimeout(ctx, 3*time.Second)
+		var err error
+		fresh := message.topic == "" || message.topic != topic
+		if message.topic != "" && j.config.Alerts.Provider == "telegram" {
+			if fresh {
+				id = 0
+			}
+			if fresh || id > 0 {
+				id, err = api.Update(request, id, message.text)
+			}
+		} else if fresh {
+			err = j.sender.Send(request, message.text)
+		}
+		cancel()
+		if err != nil {
+			j.logf("Alert delivery failed: " + err.Error())
+		} else {
+			topic = message.topic
+		}
 	}
 }
 
@@ -164,7 +196,7 @@ func (j *Job) end(result, detail, message string) int {
 		return j.local(err)
 	}
 	if message != "" {
-		if result == "done" || result == "failed" {
+		if !j.botRun && (result == "done" || result == "failed") {
 			j.progress(message)
 		} else {
 			j.logf(message)
@@ -290,6 +322,32 @@ func (j *Job) undo(action string, cause error) int {
 	return j.end("failed", detail, "Failed at "+action+". "+message+"\n"+report)
 }
 
+const progressInterval = 2 * time.Minute
+
+func (j *Job) stepUpdates(title, remaining string, details func(context.Context) string) func(bool) {
+	if j.alerts == nil {
+		return nil
+	}
+	start := time.Now()
+	last := start
+	reconnecting := false
+	return func(connected bool) {
+		now := time.Now()
+		if now.Sub(last) < progressInterval && !(reconnecting && connected) {
+			return
+		}
+		last = now
+		reconnecting = !connected
+		status := "Lost contact with the server. Reconnecting to check progress."
+		if connected {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			status = details(ctx)
+			cancel()
+		}
+		j.updateProgress(title, fmt.Sprintf("%s · %d min elapsed\n%s\n%s", title, now.Sub(start)/time.Minute, status, remaining))
+	}
+}
+
 func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline time.Time, retry bool) int {
 	if !retry {
 		if err := gitlab.Disk(j.remote, j.config.GitLab.BackupDir); err != nil {
@@ -303,11 +361,12 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 	if !deadline.IsZero() && !j.now().Before(deadline) {
 		return j.skip("maintenance window closed during disk checks", nil)
 	}
-	j.progress(current.Full + " → " + next.Full)
 	j.state.UpgradePhase = "backup"
 	if err := j.save(); err != nil {
 		return j.local(err)
 	}
+	start := time.Now()
+	j.progress("Step 1 of 3 · GitLab " + current.Full + " → " + next.Full + "\nBacking up the database, repositories, container images and settings.")
 	if err := j.backup(pkg, current); err != nil {
 		j.state.UpgradePhase = ""
 		return j.fail("Backup", err)
@@ -338,21 +397,20 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 	if err := j.save(); err != nil {
 		return j.local(err)
 	}
-	j.progress("Installing " + next.Full)
-	if err := j.remote.Step("install", []string{pkg, next.Full}, j.config.Location, j.saveActive); err != nil {
+	j.progress("Step 2 of 3 · Installing GitLab " + next.Full + "\nGitLab may be unavailable while it restarts.")
+	updates := j.stepUpdates("Installation", "One step left after this — check that GitLab is ready.", func(ctx context.Context) string {
+		return gitlab.InstallProgress(ctx, j.remote, pkg, current, next)
+	})
+	if err := j.remote.Step("install", []string{pkg, next.Full}, j.config.Location, j.saveActive, updates); err != nil {
 		return j.undo("Install", err)
 	}
 	if err := gitlab.Installed(j.remote, pkg, next); err != nil {
 		return j.undo("Install", err)
 	}
-	j.progress("Installed")
-	if err := j.health(); err != nil {
+	j.progress("Step 3 of 3 · GitLab " + next.Full + " installed\nChecking that services are running and GitLab can accept requests.")
+	if err := j.checkUpgrade(); err != nil {
 		return j.undo("Check", err)
 	}
-	if _, err := j.remote.Privileged(context.Background(), "gitlab-check"); err != nil {
-		j.logf("gitlab:check: " + err.Error())
-	}
-	j.progress("GitLab OK")
 	j.state.UpgradePhase = ""
 	j.state.LastCheck = state.Check{}
 	j.state.RetryAt = time.Time{}
@@ -360,7 +418,41 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 		j.state.Stopped = false
 		j.state.StopReason = ""
 	}
-	return j.end("done", "installed "+next.Full, "Done. Now "+next.Full)
+	elapsed := time.Since(start).Round(time.Second)
+	message := fmt.Sprintf("GitLab %s is ready. Upgrade took %d min %d sec.", next.Full, elapsed/time.Minute, elapsed%time.Minute/time.Second)
+	return j.end("done", "installed "+next.Full, message)
+}
+
+func (j *Job) checkUpgrade() error {
+	start := time.Now()
+	ticker := time.NewTicker(progressInterval)
+	defer ticker.Stop()
+	wait := func(status string, check func() error) error {
+		if j.alerts == nil {
+			return check()
+		}
+		result := make(chan error, 1)
+		go func() { result <- check() }()
+		for {
+			select {
+			case err := <-result:
+				return err
+			case now := <-ticker.C:
+				j.updateProgress("checks", fmt.Sprintf("Final checks · %d min elapsed\n%s", now.Sub(start)/time.Minute, status))
+			}
+		}
+	}
+	if err := wait("Waiting for GitLab to accept requests.", j.health); err != nil {
+		return err
+	}
+	err := wait("GitLab is responding. Its built-in checks are still running.", func() error {
+		_, err := j.remote.Privileged(context.Background(), "gitlab-check")
+		return err
+	})
+	if err != nil {
+		j.logf("gitlab:check: " + err.Error())
+	}
+	return nil
 }
 
 func (j *Job) health() error {
@@ -382,7 +474,6 @@ func (j *Job) health() error {
 }
 
 func (j *Job) backup(pkg string, current gitlab.Version) error {
-	j.progress("Backup started")
 	name := "usm-" + j.now().Format("20060102-150405") + "-" + current.Base
 	dir := j.config.GitLab.BackupDir
 	if err := config.Validate("backup name", name); err != nil {
@@ -391,7 +482,10 @@ func (j *Job) backup(pkg string, current gitlab.Version) error {
 	if err := config.Validate("backup dir", dir); err != nil {
 		return err
 	}
-	if err := j.remote.Step("backup", []string{name, dir}, j.config.Location, j.saveActive); err != nil {
+	updates := j.stepUpdates("Backup", "Two steps left after this — installation and health checks.", func(ctx context.Context) string {
+		return gitlab.BackupProgress(ctx, j.remote, dir)
+	})
+	if err := j.remote.Step("backup", []string{name, dir}, j.config.Location, j.saveActive, updates); err != nil {
 		return err
 	}
 	output, err := j.remote.Privileged(context.Background(), "backup-config-list", dir, name)
@@ -422,11 +516,7 @@ func (j *Job) backup(pkg string, current gitlab.Version) error {
 		return err
 	}
 	j.state.LastBackup = backup
-	if err := j.save(); err != nil {
-		return err
-	}
-	j.progress("Backup done")
-	return nil
+	return j.save()
 }
 
 func (j *Job) prune(keep string) error {
@@ -446,7 +536,9 @@ func (j *Job) prune(keep string) error {
 		deleted++
 	}
 	if deleted > 0 {
-		j.progress("Old backup deleted")
+		j.progress("New backup verified. Old backup removed.")
+	} else {
+		j.progress("Backup verified.")
 	}
 	return nil
 }
@@ -489,7 +581,7 @@ func (j *Job) restoreBackup() (gitlab.Version, error) {
 	if err != nil {
 		return gitlab.Version{}, err
 	}
-	if err := j.remote.Step("restore", []string{backup.Package, backup.Version, backup.Name, j.config.GitLab.BackupDir, backup.EtcTar}, j.config.Location, j.saveActive); err != nil {
+	if err := j.remote.Step("restore", []string{backup.Package, backup.Version, backup.Name, j.config.GitLab.BackupDir, backup.EtcTar}, j.config.Location, j.saveActive, nil); err != nil {
 		return gitlab.Version{}, err
 	}
 	if err := gitlab.Installed(j.remote, backup.Package, version); err != nil {

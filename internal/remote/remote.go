@@ -165,7 +165,7 @@ func Terminal(output string) bool {
 	return output == "gone" || config.Validate("digits", output) == nil
 }
 
-func (c *Client) Step(action string, args []string, location *time.Location, saveActive func(string) error) error {
+func (c *Client) Step(action string, args []string, location *time.Location, saveActive func(string) error, onPoll func(connected bool)) error {
 	if err := config.Validate("action", action); err != nil {
 		return err
 	}
@@ -231,6 +231,9 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 		var transport *TransportError
 		if errors.As(err, &transport) {
 			for {
+				if onPoll != nil {
+					onPoll(false)
+				}
 				if err := wait(ctx, 30*time.Second); err != nil {
 					return errors.New("step exceeded six-hour deadline")
 				}
@@ -259,6 +262,9 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 		}
 		if output != "running" {
 			return errors.New("unexpected step status")
+		}
+		if onPoll != nil {
+			onPoll(true)
 		}
 	}
 }
