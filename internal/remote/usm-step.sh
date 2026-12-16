@@ -26,16 +26,16 @@ read_dir() {
 running() { systemctl is-active --quiet "usm-$1.service"; }
 
 limited_skip=builds,artifacts,uploads,packages
-backup_mode() {
+read_restore_mode() {
     local file=$1 mode owner permissions
-    skip=
+    restore_skip=
     if [[ -e $file || -L $file ]]; then
         [[ -f $file && ! -L $file ]] || exit 65
         read -r owner permissions < <(stat -c '%u %a' -- "$file")
         [[ $owner == 0 ]] && (( (8#$permissions & 022) == 0 )) || exit 65
         mode=$(cat -- "$file")
         case "$mode" in
-          limited) skip=$limited_skip ;;
+          limited) restore_skip=$limited_skip ;;
           full) ;;
           *) exit 65 ;;
         esac
@@ -58,11 +58,11 @@ backup_ready() {
     [[ -d $data/db && ! -L $data/db && -d $data/repositories && ! -L $data/repositories ]] || return 1
     [[ -n $(find "$data/db" -type f -size +0c -print -quit) ]] || return 1
     [[ -d $data-etc && ! -L $data-etc && -f $etc_tar && -s $etc_tar && ! -L $etc_tar ]] || return 1
-    backup_mode "$data-etc/.usm-backup-mode"
-    if [[ -n $skip ]]; then
+    read_restore_mode "$data-etc/.usm-backup-mode"
+    if [[ -n $restore_skip ]]; then
         [[ -f $data/registry.tar.gz && -s $data/registry.tar.gz && ! -L $data/registry.tar.gz ]] || return 1
         local component
-        for component in ${skip//,/ }; do
+        for component in ${restore_skip//,/ }; do
             [[ ! -e $data/$component.tar.gz && ! -L $data/$component.tar.gz ]] || return 1
         done
     fi
@@ -172,13 +172,9 @@ case "$command" in
     [[ $# == 2 ]]; read_dir; [[ $1 == "$backup_dir" ]]
     case "$2" in
       included)
-        backup_mode /etc/usm/backup-mode
-        excludes=()
+        excludes=(--exclude=/var/opt/gitlab/gitlab-ci/builds --exclude=/var/opt/gitlab/gitlab-rails/{uploads,shared/artifacts,shared/packages})
         if [[ $backup_dir == /var/opt/gitlab/* ]]; then
             excludes+=(--exclude="$backup_dir")
-        fi
-        if [[ -n $skip ]]; then
-            excludes+=(--exclude=/var/opt/gitlab/gitlab-ci/builds --exclude=/var/opt/gitlab/gitlab-rails/{uploads,shared/artifacts,shared/packages})
         fi
         du -sbc "${excludes[@]}" -- /var/opt/gitlab /etc/gitlab | awk '$2 == "total" { print $1 }'
         exit
@@ -296,17 +292,14 @@ case "$action" in
   backup)
     [[ ! -e $dir/$name && ! -L $dir/$name && ! -e $dir/$name-etc && ! -L $dir/$name-etc ]] || exit 65
     check_staging
-    backup_mode /etc/usm/backup-mode
-    gitlab-backup create "SKIP=tar${skip:+,$skip}"
+    gitlab-backup create "SKIP=tar,$limited_skip"
     install -d -o git -g git -m 0700 "$dir/$name"
     shopt -s nullglob
     mv "$dir/backup_information.yml" "$dir/db" "$dir/repositories" "$dir"/*.tar.gz "$dir/$name/"
     shopt -u nullglob
     mkdir -m 0700 -- "$dir/$name-etc"
     gitlab-ctl backup-etc --backup-path "$dir/$name-etc"
-    if [[ -n $skip ]]; then
-        (set -C; printf 'limited\n' > "$dir/$name-etc/.usm-backup-mode")
-    fi
+    (set -C; printf 'limited\n' > "$dir/$name-etc/.usm-backup-mode")
     ;;
   install)
     apt-mark unhold "$pkg" || true
@@ -334,7 +327,7 @@ case "$action" in
     gitlab-ctl reconfigure
     gitlab-ctl stop puma
     gitlab-ctl stop sidekiq
-    GITLAB_ASSUME_YES=1 gitlab-backup restore ${skip:+"SKIP=$skip"}
+    GITLAB_ASSUME_YES=1 gitlab-backup restore ${restore_skip:+"SKIP=$restore_skip"}
     gitlab-ctl reconfigure
     gitlab-ctl restart
     ;;
