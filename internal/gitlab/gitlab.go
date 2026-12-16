@@ -403,26 +403,16 @@ func Disk(r *remote.Client, dir string) error {
 	if err != nil {
 		return err
 	}
-	size := func(entry string) (*big.Int, error) {
-		output, err := r.Privileged(context.Background(), "backup-size", dir, entry)
-		if err != nil {
-			return nil, err
-		}
-		return byteCount(strings.SplitN(strings.SplitN(output, "\n", 2)[0], "\t", 2)[0])
-	}
-	used, err := size("data")
+	output, err = r.Privileged(context.Background(), "backup-size", dir, "included")
 	if err != nil {
 		return err
 	}
-	if strings.HasPrefix(dir, "/var/opt/gitlab/") {
-		backups, err := size("backup")
-		if err != nil {
-			return err
-		}
-		used.Sub(used, backups)
+	used, err := byteCount(strings.TrimSpace(output))
+	if err != nil {
+		return err
 	}
-	if used.Sign() < 0 {
-		return errors.New("backup size exceeds GitLab size")
+	if used.Sign() == 0 {
+		return errors.New("empty GitLab backup size estimate")
 	}
 	if free.Cmp(used) <= 0 {
 		return &LowDisk{Need: used, Free: free}

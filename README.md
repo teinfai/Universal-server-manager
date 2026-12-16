@@ -76,6 +76,15 @@ Times use your chosen time zone. USM suggests a window from up to 14 days of Git
 
 - USM keeps one good backup, regardless of age. Before each GitLab upgrade it makes and checks a replacement, then removes the old copy. If space is too low or the new backup fails its checks, USM keeps the old one and stops before installing.
 - Keep an independent backup, including any external database or object storage.
+- Full backups are the default. To keep repositories, databases, the local container registry, configuration and other components but skip CI job logs, artifacts, uploads and packages, set the mode to `limited` on the GitLab host. Use the standard Linux package storage paths. USM estimates space from `/var/opt/gitlab` and `/etc/gitlab`, excluding the backup folder and the four skipped paths.
+- A limited restore leaves those four sets of files in place. It cannot recover missing files, and the restored database may refer to different files. Older full backups still restore in full. Keep the hidden mode file inside the backup’s `-etc` folder.
+- To enable limited backups, run the following on the GitLab host. Use `full` to switch back. The setting must be owned by root.
+
+```sh
+sudo mkdir -p /etc/usm
+echo limited | sudo tee /etc/usm/backup-mode
+```
+
 - **Restore** replaces GitLab data. You lose changes made after the backup. After reviewing the backup, run `sudo -u usm usm restore --yes`.
 - Controller logs are in `/var/log/usm`. GitLab host logs are in `/var/log/usm-remote`. Set how long to keep **logs** with `sudo -u usm usm retention 7` (seven days).
 

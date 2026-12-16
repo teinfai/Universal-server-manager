@@ -25,12 +25,47 @@ read_dir() {
 }
 running() { systemctl is-active --quiet "usm-$1.service"; }
 
+limited_skip=builds,artifacts,uploads,packages
+backup_mode() {
+    local file=$1 mode owner permissions
+    skip=
+    if [[ -e $file || -L $file ]]; then
+        [[ -f $file && ! -L $file ]] || exit 65
+        read -r owner permissions < <(stat -c '%u %a' -- "$file")
+        [[ $owner == 0 ]] && (( (8#$permissions & 022) == 0 )) || exit 65
+        mode=$(cat -- "$file")
+        case "$mode" in
+          limited) skip=$limited_skip ;;
+          full) ;;
+          *) exit 65 ;;
+        esac
+    fi
+}
+
+check_staging() {
+    local entry
+    for entry in "$backup_dir"/{backup_information.yml,db,repositories,*.tar.gz}; do
+        if [[ -e $entry || -L $entry ]]; then
+            printf 'Existing GitLab staging file: %s\n' "$entry" >&2
+            exit 65
+        fi
+    done
+}
+
 backup_ready() {
     local data=$1 etc_tar=$2 owner mode
     [[ -d $data && ! -L $data && -f $data/backup_information.yml && -s $data/backup_information.yml && ! -L $data/backup_information.yml ]] || return 1
     [[ -d $data/db && ! -L $data/db && -d $data/repositories && ! -L $data/repositories ]] || return 1
     [[ -n $(find "$data/db" -type f -size +0c -print -quit) ]] || return 1
     [[ -d $data-etc && ! -L $data-etc && -f $etc_tar && -s $etc_tar && ! -L $etc_tar ]] || return 1
+    backup_mode "$data-etc/.usm-backup-mode"
+    if [[ -n $skip ]]; then
+        [[ -f $data/registry.tar.gz && -s $data/registry.tar.gz && ! -L $data/registry.tar.gz ]] || return 1
+        local component
+        for component in ${skip//,/ }; do
+            [[ ! -e $data/$component.tar.gz && ! -L $data/$component.tar.gz ]] || return 1
+        done
+    fi
     read -r owner mode < <(stat -c '%u %a' -- "$etc_tar") || return 1
     [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 )) || return 1
     tar -tf "$etc_tar" | awk 'NF { found=1 } END { exit !found }'
@@ -136,6 +171,18 @@ case "$command" in
   backup-size)
     [[ $# == 2 ]]; read_dir; [[ $1 == "$backup_dir" ]]
     case "$2" in
+      included)
+        backup_mode /etc/usm/backup-mode
+        excludes=()
+        if [[ $backup_dir == /var/opt/gitlab/* ]]; then
+            excludes+=(--exclude="$backup_dir")
+        fi
+        if [[ -n $skip ]]; then
+            excludes+=(--exclude=/var/opt/gitlab/gitlab-ci/builds --exclude=/var/opt/gitlab/gitlab-rails/{uploads,shared/artifacts,shared/packages})
+        fi
+        du -sbc "${excludes[@]}" -- /var/opt/gitlab /etc/gitlab | awk '$2 == "total" { print $1 }'
+        exit
+        ;;
       data) target=/var/opt/gitlab ;;
       backup) target=$backup_dir ;;
       *) [[ $2 =~ ^usm-[0-9]{8}-[0-9]{6}-[0-9]+\.[0-9]+\.[0-9]+(-etc|_gitlab_backup\.tar)?$ ]] || exit 64
@@ -248,13 +295,18 @@ case "$action" in
   os-patch) /usr/local/sbin/usm-os.sh apply "$1" ;;
   backup)
     [[ ! -e $dir/$name && ! -L $dir/$name && ! -e $dir/$name-etc && ! -L $dir/$name-etc ]] || exit 65
-    gitlab-backup create SKIP=tar
+    check_staging
+    backup_mode /etc/usm/backup-mode
+    gitlab-backup create "SKIP=tar${skip:+,$skip}"
     install -d -o git -g git -m 0700 "$dir/$name"
     shopt -s nullglob
     mv "$dir/backup_information.yml" "$dir/db" "$dir/repositories" "$dir"/*.tar.gz "$dir/$name/"
     shopt -u nullglob
     mkdir -m 0700 -- "$dir/$name-etc"
     gitlab-ctl backup-etc --backup-path "$dir/$name-etc"
+    if [[ -n $skip ]]; then
+        (set -C; printf 'limited\n' > "$dir/$name-etc/.usm-backup-mode")
+    fi
     ;;
   install)
     apt-mark unhold "$pkg" || true
@@ -262,9 +314,8 @@ case "$action" in
     apt-mark hold "$pkg"
     ;;
   restore)
-    [[ -s $dir/$name/backup_information.yml && -d $dir/$name-etc && -f $etc_tar && ! -L $etc_tar && ! -L $dir/$name && ! -L $dir/$name-etc ]] || exit 65
-    read -r owner mode < <(stat -c '%u %a' -- "$etc_tar")
-    [[ $owner == 0 ]] && (( (8#$mode & 022) == 0 )) || exit 65
+    check_staging
+    backup_ready "$dir/$name" "$etc_tar"
     apt-cache madison "$pkg" | awk -F '|' -v wanted="$ver" '{ gsub(/[[:space:]]/, "", $2); if ($2 == wanted) found=1 } END { exit !found }'
     for entry in "$dir/$name"/*; do
       component=${entry##*/}
@@ -283,7 +334,7 @@ case "$action" in
     gitlab-ctl reconfigure
     gitlab-ctl stop puma
     gitlab-ctl stop sidekiq
-    GITLAB_ASSUME_YES=1 gitlab-backup restore
+    GITLAB_ASSUME_YES=1 gitlab-backup restore ${skip:+"SKIP=$skip"}
     gitlab-ctl reconfigure
     gitlab-ctl restart
     ;;
