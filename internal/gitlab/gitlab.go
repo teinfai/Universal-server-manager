@@ -1,18 +1,21 @@
 package gitlab
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/teinfai/Universal-server-manager/internal/config"
@@ -302,15 +305,62 @@ func httpClient() *http.Client {
 }
 
 func Stops() ([]Stop, error) {
-	response, err := httpClient().Get(stopsURL)
+	const attempts = 3
+	client := httpClient()
+	for attempt := 1; ; attempt++ {
+		data, retry, err := downloadStops(client)
+		if err == nil {
+			return parseStops(data)
+		}
+		if !retry {
+			return nil, err
+		}
+		if attempt == attempts {
+			return nil, fmt.Errorf("download failed after %d attempts: %w", attempt, err)
+		}
+		time.Sleep(time.Duration(attempt) * time.Second)
+	}
+}
+
+func temporaryNetworkError(err error) bool {
+	var network net.Error
+	var dns *net.DNSError
+	return errors.As(err, &network) && network.Timeout() ||
+		errors.As(err, &dns) && dns.IsTemporary ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH)
+}
+
+func downloadStops(client *http.Client) ([]byte, bool, error) {
+	response, err := client.Get(stopsURL)
 	if err != nil {
-		return nil, err
+		return nil, temporaryNetworkError(err), err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("upgrade path HTTP %d", response.StatusCode)
+		err := fmt.Errorf("upgrade path HTTP %d", response.StatusCode)
+		switch response.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+			http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return nil, true, err
+		default:
+			return nil, false, err
+		}
 	}
-	d := yaml.NewDecoder(response.Body)
+	const maxSize = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(response.Body, maxSize+1))
+	if err != nil {
+		return nil, temporaryNetworkError(err), err
+	}
+	if len(data) > maxSize {
+		return nil, false, errors.New("upgrade path exceeds 1 MiB")
+	}
+	return data, false, nil
+}
+
+func parseStops(data []byte) ([]Stop, error) {
+	d := yaml.NewDecoder(bytes.NewReader(data))
 	var document yaml.Node
 	if err := d.Decode(&document); err != nil {
 		return nil, err

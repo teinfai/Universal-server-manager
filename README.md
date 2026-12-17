@@ -30,6 +30,8 @@ curl -fsSL https://github.com/teinfai/Universal-server-manager/releases/latest/d
 
 Have your GitLab URL, time zone, and backup folder ready. Choose **check only** if you want to approve every update. The default check runs every four hours.
 
+If a temporary network or server error interrupts the GitLab upgrade path download, USM makes up to three attempts in total. Each attempt has a 30-second timeout. USM waits one second before the second attempt and two seconds before the third. It reports a failure only if the download still fails. Invalid upgrade instructions stop the check immediately.
+
 ## If GitLab upgrades are paused
 
 The failure alert shows the reason, free disk space, available RAM, and CPU use on the GitLab server. If USM cannot read a number, it shows **unavailable**.
