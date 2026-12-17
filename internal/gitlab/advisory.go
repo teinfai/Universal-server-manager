@@ -137,6 +137,7 @@ func affectedVersion(section string, current Version) (bool, bool) {
 
 func releaseAdvisories(content string, current Version) ([]string, bool) {
 	critical := make(map[string]bool)
+	assessed := make(map[string]bool)
 	severity := make(map[string]string)
 	for _, row := range advisoryRows.FindAllString(content, -1) {
 		cells := advisoryCells.FindAllStringSubmatch(row, 3)
@@ -171,8 +172,14 @@ func releaseAdvisories(content string, current Version) ([]string, bool) {
 		}
 		affected, known := affectedVersion(section, current)
 		if !known {
+			if !inTable && assessed[id] && title == "Detecting "+id+" Exploitation Attempts" && !advisoryImpact.MatchString(section) {
+				continue
+			}
 			unknown = true
 			continue
+		}
+		if id != "" {
+			assessed[id] = true
 		}
 		if !affected {
 			continue
