@@ -52,6 +52,28 @@ type packagePlan struct {
 	path    []gitlab.Version
 }
 
+func (j *Job) checkReport(p Plan) string {
+	title := "GitLab check complete"
+	if p.Next != "" {
+		title = "New GitLab version detected"
+	}
+	if p.Advisory == "critical" {
+		title += " · Critical security advisory"
+	}
+	message := title + "\n" + p.String()
+	switch {
+	case p.Next == "":
+		return message
+	case j.state.Stopped:
+		return message + "\nAutomatic upgrades are paused. Review the last failure before resuming."
+	case !j.config.Schedule.AutoPatch:
+		return message + "\nCheck-only mode. Use /upgrade to review and approve the update."
+	default:
+		s := j.config.Schedule
+		return message + fmt.Sprintf("\nUSM will upgrade GitLab automatically during %s–%s (%s) if safety checks pass. GitLab will restart.", s.Start, s.End, s.Timezone)
+	}
+}
+
 func (j *Job) discover(includeAdvisory, refresh bool) (packagePlan, error) {
 	var p packagePlan
 	pkg, current, err := gitlab.Package(j.remote)
@@ -87,6 +109,9 @@ func (j *Job) discover(includeAdvisory, refresh bool) (packagePlan, error) {
 			p.Advisory = advisory.Status
 		}
 		p.AdvisoryDetails = strings.Join(advisory.IDs, ", ")
+		if advisory.Reason != "" {
+			p.AdvisoryDetails = advisory.Reason
+		}
 	}
 	return p, nil
 }
@@ -126,20 +151,26 @@ func (j *Job) begin() (*os.File, error) {
 	return lock, nil
 }
 
-func (j *Job) Check() (Plan, error) {
+func (j *Job) Check(fromChat bool) (string, error) {
 	lock, err := j.begin()
 	if err != nil {
-		return Plan{}, err
+		return "", err
 	}
 	defer lock.Close()
 	if err := j.openLog(); err != nil {
-		return Plan{}, err
+		return "", err
 	}
 	p, checkErr := j.checkPlan()
-	if err := j.recordCheck(p.Plan, checkErr); err != nil {
-		return Plan{}, err
+	if err := j.recordCheck(p.Plan, checkErr, fromChat); err != nil {
+		return "", err
 	}
-	return p.Plan, checkErr
+	if checkErr != nil {
+		return "", checkErr
+	}
+	if fromChat && j.config.Alerts.Provider == "telegram" {
+		return j.checkReport(p.Plan), nil
+	}
+	return p.Plan.String(), nil
 }
 
 func (j *Job) Preview() (Plan, error) {
@@ -185,7 +216,7 @@ func (j *Job) Audit(actor, action string) error {
 	return nil
 }
 
-func (j *Job) recordCheck(plan Plan, checkErr error) error {
+func (j *Job) recordCheck(plan Plan, checkErr error, fromChat bool) error {
 	checked := state.Check{
 		Time:            j.now(),
 		Installed:       plan.Installed,
@@ -199,7 +230,8 @@ func (j *Job) recordCheck(plan Plan, checkErr error) error {
 	} else {
 		j.logf("Check: " + strings.ReplaceAll(plan.String(), "\n", "; "))
 	}
-	newCheckFailure := checkErr != nil && j.state.LastCheck.Error == ""
+	telegram := j.config.Alerts.Provider == "telegram"
+	reportFailure := checkErr != nil && (telegram || j.state.LastCheck.Error == "")
 	j.state.LastCheck = checked
 	var critical string
 	if checkErr == nil && plan.Advisory == "critical" && j.config.Alerts.Provider != "none" {
@@ -212,11 +244,16 @@ func (j *Job) recordCheck(plan Plan, checkErr error) error {
 	if err := j.save(); err != nil {
 		return err
 	}
-	if announce {
-		j.alert("Critical GitLab advisory\n" + plan.String())
+	if telegram && fromChat {
+		return nil
 	}
-	if newCheckFailure {
+	switch {
+	case reportFailure:
 		j.alert("GitLab version check failed.\n" + j.problem("", checkErr))
+	case telegram:
+		j.alert(j.checkReport(plan))
+	case announce:
+		j.alert("Critical GitLab advisory\n" + plan.String())
 	}
 	return nil
 }
@@ -236,17 +273,14 @@ func (j *Job) StatusText(ctx context.Context) (string, error) {
 }
 
 func (j *Job) statusText(s *state.State) string {
-	mode := "check only"
-	if j.config.Schedule.AutoPatch {
-		mode = "automatic patches"
-	}
+	mode := j.config.Schedule.Mode()
 	if s.Stopped {
 		mode += " (paused: " + s.StopReason + ")"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s · %s\nMaintenance: %s–%s (%s)\nCheck interval: %d minutes",
+	fmt.Fprintf(&b, "%s · %s\nMaintenance: %s–%s (%s)\n%s",
 		j.config.ServerName, mode, j.config.Schedule.Start, j.config.Schedule.End,
-		j.config.Schedule.Timezone, j.config.Schedule.CheckMinutes)
+		j.config.Schedule.Timezone, j.config.Schedule.CheckTime())
 	if s.LastCheck.Time.IsZero() {
 		b.WriteString("\nNo completed version check.")
 	} else {
@@ -264,7 +298,7 @@ func (j *Job) statusText(s *state.State) string {
 			b.WriteString(plan.String())
 		}
 	}
-	if !s.RetryAt.IsZero() && !s.Stopped && j.config.Schedule.AutoPatch {
+	if !s.RetryAt.IsZero() && !s.Stopped && j.config.Schedule.AutoPatch && !j.config.Schedule.Daily() {
 		fmt.Fprintf(&b, "\nUpgrade retry: %s", s.RetryAt.In(j.config.Location).Format(time.RFC3339))
 	}
 	if s.LastRun.Result != "" {
@@ -315,7 +349,7 @@ func (j *Job) nextWindow(start time.Time) time.Time {
 func (j *Job) deferUpgrade(reason string, start, end time.Time, report string) int {
 	now := j.now()
 	next := now.Add(retryInterval)
-	if !next.Before(end) {
+	if j.config.Schedule.Daily() || !next.Before(end) {
 		next = j.nextWindow(start)
 	}
 	j.state.RetryAt = next
@@ -367,13 +401,18 @@ func (j *Job) Run(now bool, usmVersion string) int {
 	start, end := j.maintenanceWindow(current)
 	day := current.Format("2006-01-02")
 	window := start.Format(time.RFC3339) + "/" + end.Format(time.RFC3339)
-	checkDue := j.state.LastCheck.Time.IsZero() ||
-		!current.Before(j.state.LastCheck.Time.Add(time.Duration(j.config.Schedule.CheckMinutes)*time.Minute))
-	installDue := j.config.Schedule.AutoPatch && !j.state.Stopped && current.Before(end) &&
-		j.state.LastInstallDate != start.Format("2006-01-02") &&
-		(j.state.LastWindowCheck != window ||
+	windowDate := start.Format("2006-01-02")
+	inWindow := !current.Before(start) && current.Before(end)
+	canInstall := j.config.Schedule.AutoPatch && !j.state.Stopped && inWindow && j.state.LastInstallDate != windowDate
+	checkDue := inWindow && !strings.HasPrefix(j.state.LastWindowCheck, windowDate+"T")
+	installDue := canInstall && checkDue
+	if !j.config.Schedule.Daily() {
+		checkDue = j.state.LastCheck.Time.IsZero() ||
+			!current.Before(j.state.LastCheck.Time.Add(time.Duration(j.config.Schedule.CheckMinutes)*time.Minute))
+		installDue = canInstall && (j.state.LastWindowCheck != window ||
 			(j.state.RetryAt.IsZero() && checkDue) ||
 			(!j.state.RetryAt.IsZero() && !current.Before(j.state.RetryAt)))
+	}
 	digestDue := j.digestDue(current)
 	cleanupDue := j.state.LastLogCleanup != day
 	clearNotice := j.noticeInstalled(usmVersion) && j.config.Alerts.Provider == "telegram"
@@ -403,12 +442,12 @@ func (j *Job) Run(now bool, usmVersion string) int {
 		}
 		return 0
 	}
-	if installDue {
+	if installDue || j.config.Schedule.Daily() {
 		j.state.LastWindowCheck = window
 		j.state.RetryAt = time.Time{}
 	}
 	p, checkErr := j.checkPlan()
-	if err := j.recordCheck(p.Plan, checkErr); err != nil {
+	if err := j.recordCheck(p.Plan, checkErr, false); err != nil {
 		return j.local(err)
 	}
 	if digestDue {
@@ -432,18 +471,15 @@ func (j *Job) Run(now bool, usmVersion string) int {
 		return 0
 	}
 	next := p.path[0]
-	if next.Numbers[0] != p.current.Numbers[0] || next.Numbers[1] != p.current.Numbers[1] {
-		j.logf("Automatic upgrade skipped: a minor or major upgrade requires approval.")
-		return 0
-	}
 	if err := j.preflight(); err != nil {
 		return j.deferUpgrade("GitLab preflight did not pass", start, end, "GitLab upgrade deferred.\n"+j.problem("", err))
 	}
-	if conflict := j.activityConflict(); conflict != "" {
-		return j.deferUpgrade(conflict, start, end, "")
+	conflict := j.activityConflict()
+	if conflict == "" && !j.now().Before(end) {
+		conflict = "maintenance window closed during preflight"
 	}
-	if !j.now().Before(end) {
-		return j.deferUpgrade("maintenance window closed during preflight", start, end, "")
+	if conflict != "" {
+		return j.deferUpgrade(conflict, start, end, "GitLab upgrade deferred: "+conflict+".")
 	}
 	if code := j.install(p.pkg, p.current, next, start, end, false); code != 2 {
 		return code

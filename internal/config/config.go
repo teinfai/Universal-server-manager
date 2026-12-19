@@ -122,7 +122,7 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("missing field: %s", field)
 		}
 	}
-	c := Config{Schedule: Schedule{CheckMinutes: 240}, Alerts: Alerts{Digest: "09:00"}, LogRetentionDays: 7}
+	c := Config{Schedule: Schedule{CheckMinutes: 1440}, Alerts: Alerts{Digest: "09:00"}, LogRetentionDays: 7}
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
 	if err := d.Decode(&c); err != nil {

@@ -3,6 +3,7 @@ package gitlab
 import (
 	"context"
 	"encoding/xml"
+	"fmt"
 	"html"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ const patchFeedURL = "https://docs.gitlab.com/releases/patch-releases.xml"
 type Advisory struct {
 	Status string
 	IDs    []string
+	Reason string
 }
 
 type patchEntry struct {
@@ -40,7 +42,7 @@ var (
 )
 
 func AssessAdvisory(ctx context.Context, current, next Version) Advisory {
-	unknown := Advisory{Status: "unknown"}
+	unknown := Advisory{Status: "unknown", Reason: "could not download GitLab patch announcements"}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, patchFeedURL, nil)
 	if err != nil {
 		return unknown
@@ -51,6 +53,7 @@ func AssessAdvisory(ctx context.Context, current, next Version) Advisory {
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
+		unknown.Reason = fmt.Sprintf("GitLab patch feed returned HTTP %d", response.StatusCode)
 		return unknown
 	}
 	const maxFeed = 8 << 20
@@ -60,7 +63,15 @@ func AssessAdvisory(ctx context.Context, current, next Version) Advisory {
 		Entries []patchEntry `xml:"entry"`
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxFeed+1))
-	if err != nil || len(data) > maxFeed || xml.Unmarshal(data, &feed) != nil || feed.Title != "GitLab Patch Releases" {
+	if err != nil {
+		return unknown
+	}
+	if len(data) > maxFeed {
+		unknown.Reason = "GitLab patch feed exceeds 8 MiB"
+		return unknown
+	}
+	if xml.Unmarshal(data, &feed) != nil || feed.Title != "GitLab Patch Releases" {
+		unknown.Reason = "unexpected GitLab patch feed format"
 		return unknown
 	}
 	return classifyAdvisory(feed.Entries, current, next)
@@ -226,7 +237,11 @@ func classifyAdvisory(entries []patchEntry, current, next Version) Advisory {
 	if next.Base == "" {
 		next = current
 	}
-	found, uncertain := false, false
+	required := next
+	if next.Numbers[2] == 0 && pair(next) != pair(current) {
+		required = current
+	}
+	hasReleases, found, uncertain := false, false, false
 	installed, target := current.Numbers[:3], next.Numbers[:3]
 	for _, entry := range entries {
 		match := patchTitle.FindStringSubmatch(entry.Title)
@@ -239,11 +254,15 @@ func classifyAdvisory(entries []patchEntry, current, next Version) Advisory {
 			if !valid {
 				continue
 			}
+			hasReleases = true
 			sinceInstalled := slices.Compare(version[:], installed)
 			beforeTarget := slices.Compare(version[:], target)
 			newer = newer || sinceInstalled > 0
-			found = found || beforeTarget == 0
-			onPath = onPath || beforeTarget == 0 || sinceInstalled > 0 && beforeTarget < 0 && (slices.Equal(version[:2], installed[:2]) || slices.Equal(version[:2], target[:2]))
+			matches := slices.Equal(version[:], required.Numbers[:3])
+			found = found || matches
+			between := sinceInstalled > 0 && beforeTarget < 0
+			sameBranch := slices.Equal(version[:2], installed[:2]) || slices.Equal(version[:2], target[:2])
+			onPath = onPath || matches || beforeTarget == 0 || between && sameBranch
 		}
 		if !newer && !onPath {
 			continue
@@ -256,7 +275,16 @@ func classifyAdvisory(entries []patchEntry, current, next Version) Advisory {
 		result.Status = "critical"
 		slices.Sort(result.IDs)
 		result.IDs = slices.Compact(result.IDs)
-	} else if found && !uncertain {
+	} else if !hasReleases {
+		result.Reason = "no recognized releases in GitLab patch feed"
+	} else if uncertain {
+		result.Reason = "could not interpret all relevant GitLab patch announcements"
+	} else if !found {
+		result.Reason = "no GitLab patch announcement for " + required.Base
+		if required.Numbers[2] == 0 {
+			result.Status = "not listed"
+		}
+	} else {
 		result.Status = "normal"
 	}
 	return result

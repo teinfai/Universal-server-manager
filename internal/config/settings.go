@@ -18,16 +18,30 @@ type Settings struct {
 	LogRetentionDays int      `json:"log_retention_days"`
 }
 
-func (s Schedule) Summary() string {
-	policy := "check only"
+func (s Schedule) Mode() string {
 	if s.AutoPatch {
-		policy = "automatic patch upgrades"
+		return "automatic upgrades (patch, minor and major)"
 	}
+	return "check only"
+}
+
+func (s Schedule) Daily() bool {
+	return s.CheckMinutes == 240 || s.CheckMinutes == 1440
+}
+
+func (s Schedule) CheckTime() string {
+	if s.Daily() {
+		return "Daily GitLab check at " + s.Start + " (" + s.Timezone + ")."
+	}
+	return fmt.Sprintf("Check every %d minutes.", s.CheckMinutes)
+}
+
+func (s Schedule) Summary() string {
 	end := s.End
 	if end < s.Start {
 		end += " next day"
 	}
-	return fmt.Sprintf("GitLab update window: %s–%s (%s)\nMode: %s\nCheck every %d minutes.", s.Start, end, s.Timezone, policy, s.CheckMinutes)
+	return fmt.Sprintf("GitLab update window: %s–%s (%s)\nMode: %s\n%s", s.Start, end, s.Timezone, s.Mode(), s.CheckTime())
 }
 
 func (c *Config) settings() Settings {

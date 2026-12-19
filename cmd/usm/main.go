@@ -186,9 +186,9 @@ func execute(args []string) int {
 	case "test":
 		return j.Test(selfUpdate, version)
 	case "check":
-		plan, err := j.Check()
+		text, err := j.Check(false)
 		if err == nil {
-			fmt.Println(plan.String())
+			fmt.Println(text)
 		}
 		return report(err)
 	case "window":

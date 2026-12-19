@@ -14,7 +14,7 @@ USM checks for GitLab updates, backs up GitLab, and installs one update at a tim
 | See GitLab disk space, CPU use, memory use, and upgrade status | Tap **Status** in Telegram, or run `sudo -u usm usm status` on the host |
 | Check for a GitLab update | Tap **Check GitLab updates** in Telegram, or run `sudo -u usm usm check` on the host |
 
-Updating **USM** keeps your settings and skips the install if you already have the latest release. Checking **GitLab** shows the next version. To install it, use **Upgrade** in Telegram or Discord. Check for active CI jobs first because GitLab restarts.
+Updating **USM** keeps your settings and skips the install if you already have the latest release. Automatic mode now includes **all GitLab versions**, including major upgrades. To start a manual upgrade, use **Upgrade** in Telegram or Discord. Check for active CI jobs first because GitLab restarts.
 
 **Update USM from Telegram** — Tap **Update USM** to review the version, then **Confirm USM update**. Only the person who requested the update can confirm it. The group gets progress messages during the update. **USM update complete** shows the verified installed version. If the update fails, tap **Check USM** to see the installed version.
 
@@ -28,7 +28,7 @@ Run this on the machine that will manage GitLab. It can be the GitLab server its
 curl -fsSL https://github.com/teinfai/Universal-server-manager/releases/latest/download/install.sh | sudo bash
 ```
 
-Have your GitLab URL, time zone, and backup folder ready. Choose **check only** if you want to approve every update. The default check runs every four hours.
+Have your GitLab URL, time zone, and backup folder ready. Choose **check only** if you want to approve every update. The default GitLab check runs once a day at 02:00 local time.
 
 If a temporary network or server error interrupts the GitLab upgrade path download, USM makes up to three attempts in total. Each attempt has a 30-second timeout. USM waits one second before the second attempt and two seconds before the third. It reports a failure only if the download still fails. Invalid upgrade instructions stop the check immediately.
 
@@ -54,7 +54,9 @@ Use a trusted group or channel. Its members can start ordinary upgrades. Keep bo
 
 Use `/status`, `/check`, `/window`, `/upgrade`, `/schedule`, or `/alerts`. The person who requests a change confirms it. Telegram accepts settings as text. Discord uses the settings field.
 
-Alerts are optional. With alerts enabled, the daily summary defaults to 09:00 local time. Critical alerts and update results are sent as they happen. Failed deliveries are logged.
+Telegram reports every scheduled GitLab check and every host `usm check`, including failures and checks with no update. A group `/check` gets one direct reply. When an update is available, the report says whether USM will install it automatically or needs approval. The optional daily summary defaults to 09:00 local time. Turning it off leaves check reports enabled. Failed deliveries are logged.
+
+USM checks the installed version against [GitLab patch announcements](https://docs.gitlab.com/releases/patch-releases.xml). When the next version starts a new series such as 19.7.0, USM looks for the installed patch and checks newer announcements for relevant fixes. `normal` means USM found no applicable critical advisory in the announcements it assessed. If the installed version ends in .0 and has no matching patch announcement, USM reports `not listed`. A failed or incomplete check shows `unknown` with the reason.
 
 USM announces the backup, installation and final checks during a GitLab upgrade. If a step takes over two minutes, USM posts an update with elapsed time and details such as free disk space or what the installer has finished. Telegram refreshes that same message about every two minutes. Discord gets one update per long step.
 
@@ -67,11 +69,13 @@ USM announces the backup, installation and final checks during a GitLab upgrade.
 | --- | --- |
 | See the current schedule | `sudo -u usm usm schedule` |
 | Find a quiet time | `sudo -u usm usm window` |
-| Enable automatic patches from 02:00 to 04:30 | `sudo -u usm usm schedule 240 02:00 04:30 auto` |
-| Switch back to check only | `sudo -u usm usm schedule 240 02:00 04:30 check` |
+| Check daily at 02:00 and allow automatic GitLab upgrades until 04:30 | `sudo -u usm usm schedule 1440 02:00 04:30 auto` |
+| Check daily without installing | `sudo -u usm usm schedule 1440 02:00 04:30 check` |
 | Start one upgrade now | `sudo -u usm usm run --now` |
 
-Times use your chosen time zone. USM suggests a window from up to 14 days of GitLab activity. Recent activity delays an automatic upgrade by 30 minutes or until the next window. Minor and major upgrades need approval. [GitLab upgrade paths](https://docs.gitlab.com/update/upgrade_paths/)
+**Automatic mode includes patch, minor and major GitLab upgrades.** This also applies to existing installations with `auto_patch: true`. USM installs one step per maintenance window, following [GitLab upgrade paths](https://docs.gitlab.com/update/upgrade_paths/). GitLab restarts during installation. Choose check-only mode to require approval.
+
+Daily checks use the start of the maintenance window in your chosen time zone. Both the old 240-minute setting and 1440 select this daily schedule. If USM is busy at the start, it can still check once before the window closes. A deferred upgrade waits for the next day's window. Manual checks and the optional 09:00 summary do not change this schedule. Other custom intervals keep their previous timing.
 
 </details>
 

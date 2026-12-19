@@ -74,6 +74,8 @@ func planSettings(c *config.Config, command string, args []string) (string, sett
 		}
 		if c.Alerts.Provider == "none" {
 			message = "Alert delivery is off. " + message
+		} else if c.Alerts.Provider == "telegram" {
+			message += " Telegram reports every GitLab check and upgrade result, even when the daily summary is off."
 		} else {
 			message += fmt.Sprintf(" Critical warnings and upgrade results go to %s as they happen.", c.Alerts.Provider)
 		}
@@ -132,8 +134,8 @@ func runBot(path string, c *config.Config) error {
 			text, err := j.StatusText(ctx)
 			return text, nil, err
 		case "check":
-			plan, err := j.Check()
-			return plan.String(), nil, err
+			text, err := j.Check(true)
+			return text, nil, err
 		case "window":
 			text, err := j.Window()
 			return text, nil, err
@@ -178,7 +180,7 @@ func runBot(path string, c *config.Config) error {
 			}
 			if edit == nil {
 				if command == "schedule" && current.Alerts.Provider == "discord" {
-					text += "\nTo change it, supply check minutes, start, end, and check or auto. Example: 240 02:00 04:30 auto."
+					text += "\nFor a daily check at 02:00 with automatic upgrades, enter 1440 02:00 04:30 auto."
 				} else if command == "alerts" && current.Alerts.Provider == "discord" {
 					text += "\nTo change the daily summary, enter a time like 09:00 or off in settings."
 				}

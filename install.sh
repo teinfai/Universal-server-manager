@@ -293,7 +293,7 @@ if [[ $keep_settings == false ]]; then
             ;;
     esac
     ask_timezone
-    ask 'Enable automatic patch upgrades? [y/N]' N '^[YyNn]$'
+    ask 'Enable automatic GitLab upgrades including minor and major versions? [y/N]' N '^[YyNn]$'
     auto_patch=false
     if [[ $answer == [Yy] ]]; then auto_patch=true; fi
     ask 'Backup folder on the GitLab server [/var/opt/gitlab/backups]' /var/opt/gitlab/backups '^/[A-Za-z0-9._/-]+$'
@@ -391,7 +391,7 @@ schedule:
   timezone: "$timezone"
   start: "$start_time"
   end: "$end_time"
-  check_minutes: 240
+  check_minutes: 1440
   auto_patch: $auto_patch
 log_retention_days: 7
 state_dir: "/var/lib/usm"
@@ -423,7 +423,7 @@ if ! runuser -u usm -- "$binary" "${test_args[@]}"; then
 fi
 if [[ $keep_settings == false ]]; then
     runuser -u usm -- "$binary" window --config "$config_path" || true
-    ask 'Maintenance window start [02:00]' 02:00 '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+    ask 'Daily GitLab check and maintenance window start [02:00]' 02:00 '^([01][0-9]|2[0-3]):[0-5][0-9]$'
     start_time=$answer
     while true; do
         ask 'Maintenance window end [04:30]' 04:30 '^([01][0-9]|2[0-3]):[0-5][0-9]$'
