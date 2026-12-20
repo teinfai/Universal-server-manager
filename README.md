@@ -1,6 +1,6 @@
 # Universal Server Manager (USM)
 
-USM checks for GitLab updates, backs up GitLab, and installs one update at a time.
+USM checks for GitLab updates, backs up GitLab, and installs one update at a time. Checks for USM itself are manual. Tap **Check USM** in Telegram to see the latest release.
 
 ## Everyday commands
 
@@ -10,11 +10,12 @@ USM checks for GitLab updates, backs up GitLab, and installs one update at a tim
 | See the installed and latest USM versions in Telegram | Tap **Check USM** in the menu. If a newer release is ready, tap **Update USM** in the reply. |
 | Update USM | Tap **Update USM** in the Telegram group, or run `sudo usm update` on the host |
 | Set up the group's daily summary | In Telegram, open `/help` and tap **Set up a daily summary**. Choose a time or send `/alerts 07:30`, then confirm. |
-| Change the GitLab update time | Tap **Schedule** to see the current window first. Pick a preset or **Choose my own times**, then confirm the change. |
+| Choose automatic GitLab upgrades | Open **Schedule** in Telegram. Tap **Patch**, **Minor** or **Major** to switch each type on or off, then tap **Save Settings**. |
+| Change the GitLab update time | Tap **Schedule → Change Check Time**. Pick a preset or **Choose my own times**, then tap **Save Settings**. |
 | See GitLab disk space, CPU use, memory use, and upgrade status | Tap **Status** in Telegram, or run `sudo -u usm usm status` on the host |
 | Check for a GitLab update | Tap **Check GitLab updates** in Telegram, or run `sudo -u usm usm check` on the host |
 
-Updating **USM** keeps your settings and skips the install if you already have the latest release. Automatic mode now includes **all GitLab versions**, including major upgrades. To start a manual upgrade, use **Upgrade** in Telegram or Discord. Check for active CI jobs first because GitLab restarts.
+Updating **USM** keeps your settings and skips the install if you already have the latest release. To start a manual GitLab upgrade, use **Upgrade** in Telegram or Discord. Check for active CI jobs first because GitLab restarts.
 
 **Update USM from Telegram** — Tap **Update USM** to review the version, then **Confirm USM update**. Only the person who requested the update can confirm it. The group gets progress messages during the update. **USM update complete** shows the verified installed version. If the update fails, tap **Check USM** to see the installed version.
 
@@ -73,7 +74,9 @@ USM announces the backup, installation and final checks during a GitLab upgrade.
 | Check daily without installing | `sudo -u usm usm schedule 1440 02:00 04:30 check` |
 | Start one upgrade now | `sudo -u usm usm run --now` |
 
-**Automatic mode includes patch, minor and major GitLab upgrades.** This also applies to existing installations with `auto_patch: true`. USM installs one step per maintenance window, following [GitLab upgrade paths](https://docs.gitlab.com/update/upgrade_paths/). GitLab restarts during installation. Choose check-only mode to require approval.
+**Schedule** opens with all three switches on for existing automatic schedules and all off for check-only schedules. The host commands above reset all three switches together. In Telegram, only the person who opened the schedule can edit and save it. **Back** on the main schedule screen discards changes. The buttons expire after five minutes of inactivity.
+
+USM checks each required step on the [GitLab upgrade path](https://docs.gitlab.com/update/upgrade_paths/). A patch changes the last version number, a minor upgrade changes the middle number, and a major upgrade changes the first number. If the next step is off, USM reports it and waits for a manual upgrade or a settings change. USM installs at most one automatic step per maintenance window. GitLab restarts during installation.
 
 Daily checks use the start of the maintenance window in your chosen time zone. Both the old 240-minute setting and 1440 select this daily schedule. If USM is busy at the start, it can still check once before the window closes. A deferred upgrade waits for the next day's window. Manual checks and the optional 09:00 summary do not change this schedule. Other custom intervals keep their previous timing.
 
@@ -82,11 +85,12 @@ Daily checks use the start of the maintenance window in your chosen time zone. B
 <details>
 <summary>Backups, recovery, and logs</summary>
 
-- USM keeps one good backup, regardless of age. Before each GitLab upgrade it makes and checks a replacement, then removes the old copy. If space is too low or the new backup fails its checks, USM keeps the old one and stops before installing.
+- A version check alone never removes a backup. Before a scheduled or manual upgrade, USM estimates disk use after replacement. It subtracts the space it can reclaim from the recorded backup and its settings, then adds one estimated new backup. If this would fill the disk or the check fails, USM keeps the old backup.
+- **USM checks again just before deleting the recorded backup and its settings folder.** It then creates the new backup. The actual size can differ from the estimate. If the new backup fails, USM pauses before installation and you may have no recovery copy. Separate GitLab archives stay in place.
+- After verifying the new backup, USM checks the actual space needed to download and unpack the installer. It keeps the new backup if the installer cannot fit. **Retry once** after a failed installation still checks for room to keep the recovery copy until a fresh backup passes verification.
 - Keep an independent backup, including any external database or object storage.
 - Starting with v0.18.0, USM creates only limited backups. It keeps repositories, databases, the local container registry and GitLab settings. It skips CI job logs, artifacts, uploads and packages. The old `/etc/usm/backup-mode` setting is ignored.
-- Save any skipped files you need elsewhere before the next GitLab upgrade. A verified limited backup replaces the previous USM backup, even if that backup was full.
-- The space check excludes the backup folder and the four skipped paths from the standard Linux package storage layout.
+- Save any skipped files you need elsewhere before the next GitLab upgrade. The replacement is limited even when the previous backup was full.
 - A limited restore leaves skipped files in place. It cannot recover missing files, and the restored database may refer to different files. Keep the hidden `.usm-backup-mode` file inside the backup’s `-etc` folder. Older full backups still restore in full.
 - **Restore** replaces GitLab data. You lose changes made after the backup. After reviewing the backup, run `sudo -u usm usm restore --yes`.
 - Controller logs are in `/var/log/usm`. GitLab host logs are in `/var/log/usm-remote`. Set how long to keep **logs** with `sudo -u usm usm retention 7` (seven days).
@@ -114,7 +118,7 @@ Choose a window outside GitLab upgrades. OS patches can restart services. You co
 <summary>Separate hosts, alerts, and other commands</summary>
 
 - For a separate GitLab host, follow the installer's SSH key and helper steps. Use a dedicated SSH account and the same USM release on both machines. Both need APT and systemd.
-- Before a Telegram USM update on separate hosts, run the helper command shown in the preview on the GitLab host. Low GitLab backup space gives a warning during a USM update. GitLab upgrades still require room for the new backup.
+- Before a Telegram USM update on separate hosts, run the helper command shown in the preview on the GitLab host.
 - `usm platform` shows the local OS and CPU. `usm --version` shows the USM version. Builds made without a release version display `dev`.
 - `sudo -u usm usm test` checks the connection and permissions and sends a test alert if configured.
 - `sudo -u usm usm alerts 09:00` sets the daily summary time. Use `off` to disable it.

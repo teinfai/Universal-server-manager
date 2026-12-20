@@ -415,15 +415,9 @@ func parseStops(data []byte) ([]Stop, error) {
 	return stops, nil
 }
 
-type LowDisk struct{ Need, Free *big.Int }
-
-func (e *LowDisk) Error() string { return "need " + e.Text() }
-
-func (e *LowDisk) Text() string { return gb(e.Need) + " GB free, have " + gb(e.Free) + " GB" }
-
 func gb(bytes *big.Int) string {
 	f := new(big.Float).Quo(new(big.Float).SetInt(bytes), big.NewFloat(1073741824))
-	return f.Text('f', 1)
+	return f.Text('f', 2)
 }
 
 func byteCount(text string) (*big.Int, error) {
@@ -437,33 +431,7 @@ func byteCount(text string) (*big.Int, error) {
 	return number, nil
 }
 
-func USMBackupEntries(r *remote.Client, dir string) ([]string, error) {
-	if err := config.Validate("backup dir", dir); err != nil {
-		return nil, err
-	}
-	output, err := r.Privileged(context.Background(), "backup-list", dir)
-	if err != nil {
-		return nil, err
-	}
-	var entries []string
-	for _, entry := range strings.Split(output, "\n") {
-		switch {
-		case strings.HasSuffix(entry, "_gitlab_backup.tar"):
-			if config.Validate("backup name", strings.TrimSuffix(entry, "_gitlab_backup.tar")) == nil {
-				entries = append(entries, entry)
-			}
-		case strings.HasSuffix(entry, "-etc"):
-			if config.Validate("backup name", strings.TrimSuffix(entry, "-etc")) == nil {
-				entries = append(entries, entry)
-			}
-		case config.Validate("backup name", entry) == nil:
-			entries = append(entries, entry)
-		}
-	}
-	return entries, nil
-}
-
-func backupFree(ctx context.Context, r *remote.Client, dir string) (*big.Int, error) {
+func BackupFree(ctx context.Context, r *remote.Client, dir string) (*big.Int, error) {
 	if err := config.Validate("backup dir", dir); err != nil {
 		return nil, err
 	}
@@ -481,33 +449,11 @@ func backupFree(ctx context.Context, r *remote.Client, dir string) (*big.Int, er
 }
 
 func BackupProgress(ctx context.Context, r *remote.Client, dir string) string {
-	free, err := backupFree(ctx, r, dir)
+	free, err := BackupFree(ctx, r, dir)
 	if err != nil {
 		return "The backup is running. Waiting for it to finish before checking the files."
 	}
 	return "The backup is running. " + gb(free) + " GiB free on disk."
-}
-
-func Disk(r *remote.Client, dir string) error {
-	free, err := backupFree(context.Background(), r, dir)
-	if err != nil {
-		return err
-	}
-	output, err := r.Privileged(context.Background(), "backup-size", dir, "included")
-	if err != nil {
-		return err
-	}
-	used, err := byteCount(strings.TrimSpace(output))
-	if err != nil {
-		return err
-	}
-	if used.Sign() == 0 {
-		return errors.New("empty GitLab backup size estimate")
-	}
-	if free.Cmp(used) <= 0 {
-		return &LowDisk{Need: used, Free: free}
-	}
-	return nil
 }
 
 var readyHostPattern = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)

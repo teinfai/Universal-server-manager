@@ -156,7 +156,7 @@ func execute(args []string) int {
 	defer j.Close()
 	switch command {
 	case "run":
-		code := j.Run(now, version)
+		code := j.Run(now)
 		if !now && code == 0 && c.OSPatch.Enabled {
 			osJob := job.New(c)
 			defer osJob.Close()

@@ -17,6 +17,16 @@ import (
 
 type settingsEdit func(*config.Settings) error
 
+func changeSchedule(before, after config.Schedule) settingsEdit {
+	return func(s *config.Settings) error {
+		if s.Schedule != before {
+			return errors.New("schedule changed since this request was opened. Open /schedule again")
+		}
+		s.Schedule = after
+		return nil
+	}
+}
+
 func planSettings(c *config.Config, command string, args []string) (string, settingsEdit, error) {
 	settings := config.Settings{Schedule: c.Schedule, OSPatch: c.OSPatch, Digest: c.Alerts.Digest, LogRetentionDays: c.LogRetentionDays}
 	var edit settingsEdit
@@ -29,20 +39,16 @@ func planSettings(c *config.Config, command string, args []string) (string, sett
 				if err != nil {
 					return "", nil, errors.New("check interval must be a number of minutes")
 				}
-				next.CheckMinutes, next.AutoPatch = minutes, args[3] == "auto"
+				next.CheckMinutes = minutes
+				auto := args[3] == "auto"
+				next.AutoPatch, next.AutoMinor, next.AutoMajor = auto, auto, auto
 				args = args[1:3]
 			}
 			if len(args) != 2 {
 				return "", nil, errors.New("use schedule <start-HH:MM> <end-HH:MM> or schedule <check-minutes> <start-HH:MM> <end-HH:MM> <check|auto>")
 			}
 			next.Start, next.End = args[0], args[1]
-			edit = func(s *config.Settings) error {
-				if s.Schedule != c.Schedule {
-					return errors.New("schedule changed since this request was opened")
-				}
-				s.Schedule = next
-				return nil
-			}
+			edit = changeSchedule(c.Schedule, next)
 			if err := edit(&settings); err != nil {
 				return "", nil, err
 			}
@@ -117,7 +123,21 @@ func runBot(path string, c *config.Config) error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	err := bot.Run(ctx, c, version, path, func(ctx context.Context, command, argument string) (string, bot.Confirm, error) {
+	save := func(actor, command string, edit settingsEdit) error {
+		if err := config.Change(path, edit); err != nil {
+			return err
+		}
+		audit := job.New(c)
+		defer audit.Close()
+		if err := audit.Audit(actor, command+" changed"); err != nil {
+			return fmt.Errorf("settings saved but audit log failed: %w", err)
+		}
+		return nil
+	}
+	saveSchedule := func(actor string, before, after config.Schedule) error {
+		return save(actor, "schedule", changeSchedule(before, after))
+	}
+	err := bot.Run(ctx, c, version, path, saveSchedule, func(ctx context.Context, command, argument string) (string, bot.Confirm, error) {
 		current, err := config.Load(path)
 		if err != nil {
 			return "", nil, err
@@ -159,6 +179,8 @@ func runBot(path string, c *config.Config) error {
 			text := plan.String() + "\nGitLab restarts during installation. Check active CI jobs before confirming."
 			if retry {
 				text += "\nRetry once clears the pause after a successful upgrade."
+			} else {
+				text += "\nUSM removes the recorded backup before creating a new one. If the new backup fails, installation stops and you may have no recovery copy."
 			}
 			return text, func(_ context.Context, actor string) (string, error) {
 				latest, err := config.Load(path)
@@ -187,15 +209,7 @@ func runBot(path string, c *config.Config) error {
 				return text, nil, nil
 			}
 			return text, func(_ context.Context, actor string) (string, error) {
-				if err := config.Change(path, edit); err != nil {
-					return "", err
-				}
-				audit := job.New(current)
-				defer audit.Close()
-				if err := audit.Audit(actor, command+" changed"); err != nil {
-					return "", fmt.Errorf("settings saved but audit log failed: %w", err)
-				}
-				return text, nil
+				return text, save(actor, command, edit)
 			}, nil
 		}
 		return "", nil, errors.New("unknown command")

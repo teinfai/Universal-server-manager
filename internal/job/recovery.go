@@ -27,6 +27,12 @@ func installUnchanged(base string) string {
 	return "Failed at Install. Nothing changed, GitLab is still " + base + ".\nUpdates stopped. When checked: usm resume"
 }
 
+func backupMatchesDir(backup state.Backup, dir string) bool {
+	file := filepath.Base(backup.EtcTar)
+	return config.Validate("backup name", backup.Name) == nil && config.Validate("etc file", file) == nil &&
+		backup.EtcTar == dir+"/"+backup.Name+"-etc/"+file
+}
+
 func (j *Job) retryEligible() error {
 	s := j.state
 	if !s.Stopped {
@@ -41,9 +47,7 @@ func (j *Job) retryEligible() error {
 	if err != nil || timeErr != nil || s.StopReason != "Failed at Install" || s.LastRun.Result != "failed" || s.LastRun.Detail != installUnchanged(version.Base) {
 		return errors.New("USM could not verify that the failed install left GitLab on its previous version. Review the failure on the host.")
 	}
-	dir := j.config.GitLab.BackupDir
-	file := filepath.Base(backup.EtcTar)
-	if config.Validate("backup name", backup.Name) != nil || config.Validate("etc file", file) != nil || backup.EtcTar != dir+"/"+backup.Name+"-etc/"+file {
+	if !backupMatchesDir(backup, j.config.GitLab.BackupDir) {
 		return errors.New("USM has no matching recovery backup. Check the host before resuming.")
 	}
 	return nil
@@ -75,10 +79,10 @@ func (j *Job) retryPlan(preview bool) (packagePlan, error) {
 	if err := j.checkBackup(backup); err != nil {
 		return p, err
 	}
-	if err := gitlab.Disk(j.remote, dir); err != nil {
+	if err := j.checkSpace("backup-space", dir); err != nil {
 		return p, fmt.Errorf("fresh backup space with the recovery copy kept: %w", err)
 	}
-	if err := j.installSpace(p.pkg, p.Next); err != nil {
+	if err := j.checkSpace("install-space", p.pkg, p.Next); err != nil {
 		return p, err
 	}
 	p.failure = j.state.LastRun
@@ -93,14 +97,18 @@ func (j *Job) checkBackup(b state.Backup) error {
 	return nil
 }
 
-func (j *Job) installSpace(pkg, version string) error {
-	output, err := j.remote.Privileged(context.Background(), "install-space", pkg, version)
+func (j *Job) checkSpace(check string, args ...string) error {
+	target := "installer"
+	if check == "backup-space" {
+		target = "backup"
+	}
+	output, err := j.remote.Privileged(context.Background(), check, args...)
 	if err != nil {
-		return fmt.Errorf("cannot verify GitLab package space: %w", err)
+		return fmt.Errorf("cannot verify space for the GitLab %s: %w", target, err)
 	}
 	output = strings.TrimSpace(output)
 	if output == "" {
-		return errors.New("the GitLab host did not report package space")
+		return fmt.Errorf("the GitLab host did not report %s space", target)
 	}
 	if output != "ok" {
 		return errors.New(output)

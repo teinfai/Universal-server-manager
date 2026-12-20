@@ -71,6 +71,54 @@ backup_ready() {
     tar -tf "$etc_tar" | awk 'NF { found=1 } END { exit !found }'
 }
 
+free_bytes() {
+    df -B1 --output=avail -- "$1" | awk 'NR == 2 && $1 ~ /^[0-9]+$/ { print $1; ok=1 } END { exit !ok }'
+}
+
+gib() { awk -v bytes="$1" 'BEGIN { printf "%.2f GiB", bytes/1073741824 }'; }
+
+backup_estimate() {
+    local -a excludes
+    excludes=(--exclude=/var/opt/gitlab/gitlab-ci/builds --exclude=/var/opt/gitlab/gitlab-rails/{uploads,shared/artifacts,shared/packages})
+    if [[ $backup_dir == /var/opt/gitlab/* || $backup_dir == /etc/gitlab/* ]]; then
+        excludes+=(--exclude="$backup_dir")
+    fi
+    du -sbc "${excludes[@]}" -- /var/opt/gitlab /etc/gitlab | awk '$2 == "total" { print $1 }'
+}
+
+check_backup_space() {
+    local old dev reclaim=0 estimate usage used free other capacity
+    estimate=$(backup_estimate)
+    check_staging
+    if (( $# == 2 )); then
+        valid_name "$1" && [[ $2 =~ ^gitlab_config_[0-9_]+\.tar$ ]] || exit 64
+        old=$backup_dir/$1
+        backup_ready "$old" "$old-etc/$2" || exit 65
+        dev=$(stat -Lc %d -- "$backup_dir")
+        [[ $(stat -Lc %d -- "$old") == "$dev" && $(stat -Lc %d -- "$old-etc") == "$dev" ]] || exit 65
+        reclaim=$(find "$old" "$old-etc" -xdev -type f -links 1 -printf '%b\n' | awk '{ blocks += $1 } END { printf "%.0f", blocks*512 }')
+    fi
+    usage=$(df -B1 --output=used,avail -- "$backup_dir" | awk 'NR == 2 && NF == 2 { print $1, $2 }')
+    read -r used free <<< "$usage"
+    [[ $used =~ ^[0-9]{1,18}$ && $free =~ ^[0-9]{1,18}$ && $reclaim =~ ^[0-9]{1,18}$ && $estimate =~ ^[1-9][0-9]{0,17}$ ]] || exit 65
+    (( reclaim <= used )) || exit 65
+    other=$((used - reclaim))
+    capacity=$((used + free))
+    if (( other + estimate >= capacity )); then
+        if [[ $command == execute ]]; then
+            log 'Backup space check failed before writing the new backup'
+            exit 65
+        fi
+        printf 'Not enough space for the GitLab backup. Other files use %s. The new backup needs about %s. Usable capacity is %s.\n' "$(gib "$other")" "$(gib "$estimate")" "$(gib "$capacity")"
+        exit 0
+    fi
+}
+
+remove_backup() {
+    valid_name "$1" || exit 64
+    rm -rf --one-file-system -- "${backup_dir:?}/$1" "${backup_dir:?}/$1-etc"
+}
+
 case "$command" in
   check) [[ $# == 0 && -x /usr/local/sbin/usm-activity.sh && -r /etc/usm-backup-dir ]]; exit ;;
   services) [[ $# == 0 ]]; exec gitlab-ctl status ;;
@@ -82,8 +130,10 @@ case "$command" in
         valid_id "$1" || exit 64
         file=$logs/$1.log
         if [[ -f $file && ! -L $file ]]; then
-            tail -c 65536 -- "$file" | awk '
-                /No space left on device|not have enough free space|don.t have enough free space/ { reason="There is not enough disk space." }
+            tail -c 65536 -- "$file" | awk -v step="${1%%-*}" '
+                /No space left on device|not have enough free space|don.t have enough free space/ { reason="Ran out of space during the GitLab " step " step." }
+                /Backup space check failed before writing the new backup/ { reason="Not enough space for the new backup. No backup was removed." }
+                /not have enough free space in .*apt\/archives|don.t have enough free space in .*apt\/archives/ { reason="Not enough space to download the GitLab installer." }
                 /Cannot allocate memory|Out of memory/ { reason="The server ran out of memory." }
                 /Could not get lock|Unable to acquire the dpkg frontend lock/ { reason="The package manager is locked." }
                 /Temporary failure resolving/ { reason="The server could not resolve a download host name." }
@@ -118,9 +168,8 @@ case "$command" in
     [[ $# == 2 && $1 =~ ^gitlab-(ce|ee)$ && $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+-(ce|ee)\.[0-9]+$ ]] || exit 64
     arch=$(dpkg --print-architecture)
     metadata=$(apt-cache --no-all-versions show "$1:$arch=$2")
-    installed=$(awk '$1 == "Installed-Size:" {print $2; exit}' <<< "$metadata")
     download=$(awk '$1 == "Size:" {print $2; exit}' <<< "$metadata")
-    [[ $installed =~ ^[1-9][0-9]{0,12}$ && $download =~ ^[1-9][0-9]{0,15}$ ]] || exit 65
+    [[ $download =~ ^[1-9][0-9]{0,15}$ ]] || exit 65
     assignment=$(apt-config shell archive_dir 'Dir::Cache::archives/d')
     [[ $assignment =~ ^archive_dir=\'(/[^\']*)\'$ ]] || exit 65
     archive_dir=${BASH_REMATCH[1]}
@@ -132,21 +181,23 @@ case "$command" in
             download=0
         fi
     fi
-    unpack=$(( installed * 1024 ))
-    unpack_dev=$(stat -Lc %d -- /opt/gitlab)
-    archive_dev=$(stat -Lc %d -- "$archive_dir")
-    if [[ $unpack_dev == "$archive_dev" ]]; then
-        unpack=$(( unpack + download ))
-    else
-        free=$(df -B1 --output=avail -- "$archive_dir" | tail -n 1)
-        if (( free <= download )); then
-            printf 'APT cache needs %d MiB, has %d MiB.\n' "$(( (download + 1048575) / 1048576 ))" "$(( free / 1048576 ))"
+    if (( download > 0 )); then
+        archive_free=$(free_bytes "$archive_dir")
+        if (( archive_free <= download )); then
+            printf 'GitLab installer download needs %s. Available: %s.\n' "$(gib "$download")" "$(gib "$archive_free")"
             exit 0
         fi
     fi
-    free=$(df -B1 --output=avail -- /opt/gitlab | tail -n 1)
-    if (( free <= unpack )); then
-        printf 'GitLab package needs %d MiB, has %d MiB.\n' "$(( (unpack + 1048575) / 1048576 ))" "$(( free / 1048576 ))"
+    installed=$(awk '$1 == "Installed-Size:" {print $2; exit}' <<< "$metadata")
+    [[ $installed =~ ^[1-9][0-9]{0,12}$ ]] || exit 65
+    unpack=$(( installed * 1024 ))
+    unpack_dev=$(stat -Lc %d -- /opt/gitlab)
+    archive_dev=$(stat -Lc %d -- "$archive_dir")
+    unpack_free=$(free_bytes /opt/gitlab)
+    if [[ $unpack_dev == "$archive_dev" ]] && (( download > 0 && unpack_free <= unpack + download )); then
+        printf 'GitLab installer needs %s (%s to download and %s to unpack). Available: %s.\n' "$(gib "$((unpack + download))")" "$(gib "$download")" "$(gib "$unpack")" "$(gib "$unpack_free")"
+    elif (( unpack_free <= unpack )); then
+        printf 'Unpacking the GitLab installer needs %s. Available: %s.\n' "$(gib "$unpack")" "$(gib "$unpack_free")"
     else
         printf 'ok\n'
     fi
@@ -168,17 +219,18 @@ case "$command" in
     if [[ $command == backup-list ]]; then exec ls -1 -- "$backup_dir"; fi
     exec df -B1 --output=avail -- "$backup_dir"
     ;;
+  backup-space)
+    [[ $# == 1 || $# == 3 ]] || exit 64
+    read_dir
+    [[ $1 == "$backup_dir" ]] || exit 64
+    check_backup_space "${@:2}"
+    echo ok
+    exit 0
+    ;;
   backup-size)
     [[ $# == 2 ]]; read_dir; [[ $1 == "$backup_dir" ]]
     case "$2" in
-      included)
-        excludes=(--exclude=/var/opt/gitlab/gitlab-ci/builds --exclude=/var/opt/gitlab/gitlab-rails/{uploads,shared/artifacts,shared/packages})
-        if [[ $backup_dir == /var/opt/gitlab/* ]]; then
-            excludes+=(--exclude="$backup_dir")
-        fi
-        du -sbc "${excludes[@]}" -- /var/opt/gitlab /etc/gitlab | awk '$2 == "total" { print $1 }'
-        exit
-        ;;
+      included) backup_estimate; exit ;;
       data) target=/var/opt/gitlab ;;
       backup) target=$backup_dir ;;
       *) [[ $2 =~ ^usm-[0-9]{8}-[0-9]{6}-[0-9]+\.[0-9]+\.[0-9]+(-etc|_gitlab_backup\.tar)?$ ]] || exit 64
@@ -198,8 +250,11 @@ case "$command" in
     exit
     ;;
   backup-remove)
-    [[ $# == 2 && $2 =~ ^usm-[0-9]{8}-[0-9]{6}-[0-9]+\.[0-9]+\.[0-9]+(-etc|_gitlab_backup\.tar)?$ ]]; read_dir; [[ $1 == "$backup_dir" ]]
-    exec rm -rf -- "$backup_dir/$2"
+    [[ $# == 2 ]]; read_dir; [[ $1 == "$backup_dir" ]]
+    exec 4>"$state/step.lock"
+    flock -n 4
+    remove_backup "$2"
+    exit
     ;;
   poll|step-available)
     [[ $# == 1 ]]; valid_id "$1"
@@ -235,11 +290,14 @@ if [[ $action != os-patch ]]; then read_dir; fi
 case "$action" in
   os-patch) [[ $# == 1 && $1 =~ ^(0|[1-9][0-9]{0,11})$ ]] ;;
   backup)
-    [[ $# -eq 2 ]] || exit 64
+    [[ $# -eq 2 || $# -eq 4 ]] || exit 64
     name=$1
     dir=$2
-    [[ $name =~ ^usm-[0-9]{8}-[0-9]{6}-[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 64
+    valid_name "$name" || exit 64
     [[ $dir == "$backup_dir" ]] || exit 64
+    if (( $# == 4 )); then
+        valid_name "$3" && [[ $name != "$3" && $4 =~ ^gitlab_config_[0-9_]+\.tar$ ]] || exit 64
+    fi
     ;;
   install|restore)
     if [[ $action == install ]]; then
@@ -291,7 +349,11 @@ case "$action" in
   os-patch) /usr/local/sbin/usm-os.sh apply "$1" ;;
   backup)
     [[ ! -e $dir/$name && ! -L $dir/$name && ! -e $dir/$name-etc && ! -L $dir/$name-etc ]] || exit 65
-    check_staging
+    check_backup_space "${@:3}"
+    if (( $# == 4 )); then
+        log "Removing previous USM backup $3"
+        remove_backup "$3"
+    fi
     gitlab-backup create "SKIP=tar,$limited_skip"
     install -d -o git -g git -m 0700 "$dir/$name"
     shopt -s nullglob

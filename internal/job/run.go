@@ -262,7 +262,11 @@ func (j *Job) fail(action string, cause error) int {
 	var message string
 	switch action {
 	case "Backup":
-		message = "Failed at " + action + ". Nothing changed.\nWhen fixed: usm resume"
+		message = "GitLab backup failed. Installation did not start."
+		if j.state.LastBackup.Name == "" {
+			message += " No verified USM backup is recorded."
+		}
+		message += "\nCheck the backup before running usm resume."
 	case "Restore":
 		message = "Restore failed. Check by hand."
 	}
@@ -349,13 +353,22 @@ func (j *Job) stepUpdates(title, remaining string, details func(context.Context)
 }
 
 func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline time.Time, retry bool) int {
+	dir := j.config.GitLab.BackupDir
+	previous := j.state.LastBackup
+	replace := previous.Name != "" && !retry
+	spaceArgs := []string{dir}
+	if replace {
+		if previous.Package != pkg || !backupMatchesDir(previous, dir) {
+			return j.skip("The recorded USM backup does not match this GitLab installation.", nil)
+		}
+		if err := gitlab.Installed(j.remote, pkg, current); err != nil {
+			return j.skip("Old backup kept. Cannot confirm the current GitLab version", err)
+		}
+		spaceArgs = append(spaceArgs, previous.Name, filepath.Base(previous.EtcTar))
+	}
 	if !retry {
-		if err := gitlab.Disk(j.remote, j.config.GitLab.BackupDir); err != nil {
-			var low *gitlab.LowDisk
-			if errors.As(err, &low) {
-				return j.skip("not enough disk space. Need "+low.Text(), nil)
-			}
-			return j.skip("cannot read disk space", err)
+		if err := j.checkSpace("backup-space", spaceArgs...); err != nil {
+			return j.skip(err.Error()+" No backup was removed.", nil)
 		}
 	}
 	if !deadline.IsZero() && !j.now().Before(deadline) {
@@ -366,16 +379,22 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 		return j.local(err)
 	}
 	start := time.Now()
-	j.progress("Step 1 of 3 · GitLab " + current.Full + " → " + next.Full + "\nBacking up the database, repositories, container images and settings.")
-	if err := j.backup(pkg, current); err != nil {
+	message := "Step 1 of 3 · GitLab " + current.Full + " → " + next.Full
+	if replace {
+		message += "\nRemoving the previous USM backup before creating a new one."
+	}
+	j.progress(message + "\nBacking up the database, repositories, container images and settings.")
+	if err := j.backup(pkg, current, replace); err != nil {
 		j.state.UpgradePhase = ""
 		return j.fail("Backup", err)
 	}
-	err := j.prune(j.state.LastBackup.Name)
-	if err == nil {
-		err = j.installSpace(pkg, next.Full)
+	j.progress("Backup verified. Checking space to download and unpack the GitLab installer.")
+	if retry {
+		if _, err := j.remote.Privileged(context.Background(), "backup-remove", dir, previous.Name); err != nil {
+			return j.blockRetry(fmt.Errorf("cannot remove the previous recovery backup: %w", err))
+		}
 	}
-	if err != nil {
+	if err := j.checkSpace("install-space", pkg, next.Full); err != nil {
 		if retry {
 			return j.blockRetry(err)
 		}
@@ -419,7 +438,7 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 		j.state.StopReason = ""
 	}
 	elapsed := time.Since(start).Round(time.Second)
-	message := fmt.Sprintf("GitLab %s is ready. Upgrade took %d min %d sec.", next.Full, elapsed/time.Minute, elapsed%time.Minute/time.Second)
+	message = fmt.Sprintf("GitLab %s is ready. Upgrade took %d min %d sec.", next.Full, elapsed/time.Minute, elapsed%time.Minute/time.Second)
 	return j.end("done", "installed "+next.Full, message)
 }
 
@@ -473,7 +492,7 @@ func (j *Job) health() error {
 	}
 }
 
-func (j *Job) backup(pkg string, current gitlab.Version) error {
+func (j *Job) backup(pkg string, current gitlab.Version, replace bool) error {
 	name := "usm-" + j.now().Format("20060102-150405") + "-" + current.Base
 	dir := j.config.GitLab.BackupDir
 	if err := config.Validate("backup name", name); err != nil {
@@ -485,7 +504,16 @@ func (j *Job) backup(pkg string, current gitlab.Version) error {
 	updates := j.stepUpdates("Backup", "Two steps left after this — installation and health checks.", func(ctx context.Context) string {
 		return gitlab.BackupProgress(ctx, j.remote, dir)
 	})
-	if err := j.remote.Step("backup", []string{name, dir}, j.config.Location, j.saveActive, updates); err != nil {
+	args := []string{name, dir}
+	previous := j.state.LastBackup
+	if replace {
+		args = append(args, previous.Name, filepath.Base(previous.EtcTar))
+		j.state.LastBackup = state.Backup{}
+	}
+	if err := j.remote.Step("backup", args, j.config.Location, j.saveActive, updates); err != nil {
+		if replace && j.state.ActiveStep == "" && j.checkBackup(previous) == nil {
+			j.state.LastBackup = previous
+		}
 		return err
 	}
 	output, err := j.remote.Privileged(context.Background(), "backup-config-list", dir, name)
@@ -517,30 +545,6 @@ func (j *Job) backup(pkg string, current gitlab.Version) error {
 	}
 	j.state.LastBackup = backup
 	return j.save()
-}
-
-func (j *Job) prune(keep string) error {
-	dir := j.config.GitLab.BackupDir
-	entries, err := gitlab.USMBackupEntries(j.remote, dir)
-	if err != nil {
-		return fmt.Errorf("cannot list old backups: %w", err)
-	}
-	deleted := 0
-	for _, entry := range entries {
-		if entry == keep || entry == keep+"-etc" || entry == keep+"_gitlab_backup.tar" {
-			continue
-		}
-		if _, err := j.remote.Privileged(context.Background(), "backup-remove", dir, entry); err != nil {
-			return fmt.Errorf("cannot remove the old backup: %w", err)
-		}
-		deleted++
-	}
-	if deleted > 0 {
-		j.progress("New backup verified. Old backup removed.")
-	} else {
-		j.progress("Backup verified.")
-	}
-	return nil
 }
 
 var (
@@ -769,13 +773,8 @@ func (j *Job) Test(selfUpdate bool, version string) int {
 	_, _, packageErr := gitlab.Package(j.remote)
 	report("Package", packageErr)
 	report("Services", gitlab.Services(j.remote))
-	diskErr := gitlab.Disk(j.remote, j.config.GitLab.BackupDir)
-	var low *gitlab.LowDisk
-	if selfUpdate && errors.As(diskErr, &low) {
-		fmt.Println("WARN GitLab backup space:", low.Error(), "GitLab upgrades will wait.")
-	} else {
-		report("Disk space", diskErr)
-	}
+	_, dirErr := gitlab.BackupFree(context.Background(), j.remote, j.config.GitLab.BackupDir)
+	report("GitLab backup folder", dirErr)
 	report("GitLab ready", gitlab.Ready(j.remote, j.config.GitLab.URL))
 	_, err = gitlab.Stops()
 	report("Stops file", err)

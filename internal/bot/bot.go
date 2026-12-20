@@ -20,6 +20,8 @@ type Action func(ctx context.Context, command, argument string) (string, Confirm
 
 type Confirm func(ctx context.Context, actor string) (string, error)
 
+type SaveSchedule func(actor string, before, after config.Schedule) error
+
 var ErrUpgradePaused = errors.New("GitLab upgrades are paused")
 
 type command struct {
@@ -42,20 +44,22 @@ type confirmation struct {
 	actor   string
 	expires time.Time
 	apply   Confirm
+	draft   *scheduleDraft
 }
 
 type controller struct {
-	configPath string
-	version    string
-	commands   []command
-	action     Action
-	sender     notify.Sender
-	workers    chan struct{}
-	mu         sync.Mutex
-	pending    map[string]confirmation
+	configPath   string
+	version      string
+	commands     []command
+	action       Action
+	saveSchedule SaveSchedule
+	sender       notify.Sender
+	workers      chan struct{}
+	mu           sync.Mutex
+	pending      map[string]confirmation
 }
 
-func Run(ctx context.Context, c *config.Config, version, configPath string, action Action) error {
+func Run(ctx context.Context, c *config.Config, version, configPath string, saveSchedule SaveSchedule, action Action) error {
 	b := &controller{
 		configPath: configPath,
 		version:    version,
@@ -68,10 +72,11 @@ func Run(ctx context.Context, c *config.Config, version, configPath string, acti
 			{"alerts", "Alerts", "View or change alert timing", true},
 			{"window", "Recommend a window", "Find quiet times for GitLab maintenance", false},
 		},
-		action:  action,
-		sender:  notify.FromConfig(c),
-		workers: make(chan struct{}, 4),
-		pending: make(map[string]confirmation),
+		action:       action,
+		saveSchedule: saveSchedule,
+		sender:       notify.FromConfig(c),
+		workers:      make(chan struct{}, 4),
+		pending:      make(map[string]confirmation),
 	}
 	switch c.Alerts.Provider {
 	case "", "none":
@@ -163,7 +168,7 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 	}
 	if name == "help" {
 		b.reply(send, "What would you like to do?", [][]button{
-			{{"Change GitLab update time", "usm:menu:schedule"}},
+			{{"GitLab schedule and upgrades", "usm:menu:schedule"}},
 			{{"Set up a daily summary", "usm:menu:alerts"}},
 			{{"See all commands", "usm:menu:menu"}},
 		})
@@ -183,7 +188,7 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 		return
 	}
 	if name == "schedule" && argument == "" && strings.HasPrefix(actor, "telegram:") {
-		b.schedulePicker("", send)
+		b.openSchedule(actor, send)
 		return
 	}
 	text, apply, err := b.action(ctx, name, argument)
@@ -219,7 +224,7 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 }
 
 func (b *controller) offerConfirmation(actor, text, label string, apply Confirm, send reply) {
-	token, ok := b.saveConfirmation(actor, apply)
+	token, ok := b.savePending(confirmation{actor: actor, apply: apply})
 	if !ok {
 		b.reply(send, "Too many confirmations are pending. Try again shortly.", nil)
 		return
@@ -228,7 +233,7 @@ func (b *controller) offerConfirmation(actor, text, label string, apply Confirm,
 	b.reply(send, text+"\n\nConfirmation expires in 5 minutes.", rows)
 }
 
-func (b *controller) saveConfirmation(actor string, apply Confirm) (string, bool) {
+func (b *controller) savePending(pending confirmation) (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
@@ -241,23 +246,24 @@ func (b *controller) saveConfirmation(actor string, apply Confirm) (string, bool
 		return "", false
 	}
 	token := rand.Text()
-	b.pending[token] = confirmation{actor, now.Add(confirmationTTL), apply}
+	pending.expires = now.Add(confirmationTTL)
+	b.pending[token] = pending
 	return token, true
 }
 
-func (b *controller) takeConfirmation(actor, token string) (Confirm, string) {
+func (b *controller) takePending(actor, token string, schedule bool) (confirmation, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	item, ok := b.pending[token]
 	if !ok || !time.Now().Before(item.expires) {
 		delete(b.pending, token)
-		return nil, "That confirmation has expired or was already used."
+		return confirmation{}, "That request expired or was already used. Please open it again."
 	}
-	if item.actor != actor {
-		return nil, "Only the requester can confirm or cancel this action."
+	if item.actor != actor || (item.draft != nil) != schedule {
+		return confirmation{}, "Only the requester can use these buttons."
 	}
 	delete(b.pending, token)
-	return item.apply, ""
+	return item, ""
 }
 
 func (b *controller) button(ctx context.Context, actor, id string, send, finish reply) {
@@ -273,13 +279,9 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 		return
 	}
 	switch operation {
-	case "pick-time":
+	case "pick-time", "schedule":
 		if strings.HasPrefix(actor, "telegram:") {
-			b.schedulePicker(value, send)
-		}
-	case "schedule":
-		if strings.HasPrefix(actor, "telegram:") && len(strings.Fields(value)) == 2 {
-			b.prepare(ctx, actor, "schedule", value, send)
+			b.openSchedule(actor, send)
 		}
 	case "alerts":
 		if strings.HasPrefix(actor, "telegram:") {
@@ -288,8 +290,8 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 	case "menu":
 		b.prepare(ctx, actor, value, "", send)
 	case "confirm", "cancel":
-		apply, message := b.takeConfirmation(actor, value)
-		if apply == nil {
+		item, message := b.takePending(actor, value, false)
+		if message != "" {
 			b.reply(send, message, nil)
 			return
 		}
@@ -298,7 +300,7 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 			return
 		}
 		b.reply(send, "Confirmation received.", nil)
-		text, err := apply(ctx, actor)
+		text, err := item.apply(ctx, actor)
 		if err != nil {
 			text = chatError(err)
 		}

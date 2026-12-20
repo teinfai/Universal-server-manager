@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/teinfai/Universal-server-manager/internal/state"
@@ -18,11 +19,39 @@ type Settings struct {
 	LogRetentionDays int      `json:"log_retention_days"`
 }
 
-func (s Schedule) Mode() string {
-	if s.AutoPatch {
-		return "automatic upgrades (patch, minor and major)"
+func (s *Schedule) UnmarshalJSON(data []byte) error {
+	type plain Schedule
+	var legacy struct {
+		AutoPatch *bool `json:"auto_patch"`
 	}
-	return "check only"
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	if legacy.AutoPatch != nil {
+		s.AutoMinor, s.AutoMajor = *legacy.AutoPatch, *legacy.AutoPatch
+	}
+	return json.Unmarshal(data, (*plain)(s))
+}
+
+func (s Schedule) Automatic() bool {
+	return s.AutoPatch || s.AutoMinor || s.AutoMajor
+}
+
+func (s Schedule) Mode() string {
+	var enabled []string
+	if s.AutoPatch {
+		enabled = append(enabled, "patch")
+	}
+	if s.AutoMinor {
+		enabled = append(enabled, "minor")
+	}
+	if s.AutoMajor {
+		enabled = append(enabled, "major")
+	}
+	if len(enabled) == 0 {
+		return "check only"
+	}
+	return "automatic upgrades (" + strings.Join(enabled, ", ") + ")"
 }
 
 func (s Schedule) Daily() bool {
@@ -48,8 +77,12 @@ func (c *Config) settings() Settings {
 	return Settings{Schedule: c.Schedule, OSPatch: c.OSPatch, Digest: c.Alerts.Digest, LogRetentionDays: c.LogRetentionDays}
 }
 
+func ValidWindow(start, end string) bool {
+	return start != end && Validate("start", start) == nil && Validate("start", end) == nil
+}
+
 func (s Settings) Validate() error {
-	if Validate("start", s.Schedule.Start) != nil || Validate("start", s.Schedule.End) != nil || s.Schedule.Start == s.Schedule.End {
+	if !ValidWindow(s.Schedule.Start, s.Schedule.End) {
 		return errors.New("maintenance window requires distinct start and end times in HH:MM")
 	}
 	if s.Schedule.CheckMinutes < 1 {
@@ -65,10 +98,10 @@ func (s Settings) Validate() error {
 		return errors.New("log retention must be between 1 and 36500 days")
 	}
 	if s.OSPatch.Enabled {
-		if Validate("start", s.OSPatch.Start) != nil || Validate("start", s.OSPatch.End) != nil || s.OSPatch.Start == s.OSPatch.End {
+		if !ValidWindow(s.OSPatch.Start, s.OSPatch.End) {
 			return errors.New("OS patching requires distinct start and end times in HH:MM")
 		}
-		if s.Schedule.AutoPatch && (inWindow(s.OSPatch.Start, s.Schedule.Start, s.Schedule.End) || inWindow(s.Schedule.Start, s.OSPatch.Start, s.OSPatch.End)) {
+		if s.Schedule.Automatic() && (inWindow(s.OSPatch.Start, s.Schedule.Start, s.Schedule.End) || inWindow(s.Schedule.Start, s.OSPatch.Start, s.OSPatch.End)) {
 			return errors.New("automatic OS and GitLab maintenance windows must not overlap")
 		}
 	}

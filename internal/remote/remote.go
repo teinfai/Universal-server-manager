@@ -175,6 +175,9 @@ func (c *Client) Step(action string, args []string, location *time.Location, sav
 		"restore":  {"package", "version", "backup name", "backup dir", "etc tar"},
 		"os-patch": {"deadline"},
 	}[action]
+	if action == "backup" && len(args) == 4 {
+		kinds = append(kinds, "backup name", "etc file")
+	}
 	if len(args) != len(kinds) {
 		return errors.New("invalid step argument count")
 	}

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ type telegramUser struct {
 }
 
 type telegramMessage struct {
+	ID       int64        `json:"message_id"`
 	From     telegramUser `json:"from"`
 	Date     int64        `json:"date"`
 	Text     string       `json:"text"`
@@ -110,7 +112,7 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 	if !allowed(message) {
 		return
 	}
-	send := func(text string, rows [][]button) error {
+	deliver := func(edit bool, text string, rows [][]button) error {
 		var keyboard [][]map[string]string
 		for _, row := range rows {
 			var buttons []map[string]string
@@ -120,7 +122,11 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 			keyboard = append(keyboard, buttons)
 		}
 		request := map[string]any{"chat_id": group, "text": notify.Clip(text, 4096)}
-		if message.ThreadID != 0 {
+		method := "sendMessage"
+		if edit {
+			method = "editMessageText"
+			request["message_id"] = message.ID
+		} else if message.ThreadID != 0 {
 			request["message_thread_id"] = message.ThreadID
 		}
 		if len(keyboard) > 0 {
@@ -128,7 +134,10 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		return api.Call(sendCtx, "sendMessage", request, nil)
+		return api.Call(sendCtx, method, request, nil)
+	}
+	send := func(text string, rows [][]button) error {
+		return deliver(false, text, rows)
 	}
 	reviewUpdate := func(user int64, actor, tag string) {
 		b.telegramApproval(ctx, api, group, user, actor, "self-update", tag, "Confirm USM update", send)
@@ -146,6 +155,25 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		}
 		actor := "telegram:" + strconv.FormatInt(callback.From.ID, 10)
 		if !b.start(func() {
+			if data, ok := strings.CutPrefix(callback.Data, "usm:edit:"); ok {
+				token, action, _ := strings.Cut(data, ":")
+				item, warning := b.takePending(actor, token, true)
+				answer(warning)
+				if warning != "" {
+					return
+				}
+				b.editSchedule(ctx, actor, item.draft, action, func(text string, rows [][]button) error {
+					err := deliver(true, text, rows)
+					if errors.Is(err, notify.ErrMessageUnchanged) {
+						return nil
+					}
+					if err != nil {
+						return send(text, rows)
+					}
+					return nil
+				})
+				return
+			}
 			answer("")
 			if callback.Data == "usm:recheck:upgrade" {
 				b.telegramApproval(ctx, api, group, callback.From.ID, actor, "retry", "", "Retry once", send)

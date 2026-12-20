@@ -24,6 +24,8 @@ type Plan struct {
 	Advisory        string
 	AdvisoryDetails string
 	PauseReason     string
+	updateType      string
+	automatic       bool
 	failure         state.Run
 	backup          state.Backup
 }
@@ -66,8 +68,10 @@ func (j *Job) checkReport(p Plan) string {
 		return message
 	case j.state.Stopped:
 		return message + "\nAutomatic upgrades are paused. Review the last failure before resuming."
-	case !j.config.Schedule.AutoPatch:
+	case !j.config.Schedule.Automatic():
 		return message + "\nCheck-only mode. Use /upgrade to review and approve the update."
+	case !p.automatic:
+		return message + "\nAutomatic " + p.updateType + " upgrades are off. Use /upgrade to review this step."
 	default:
 		s := j.config.Schedule
 		return message + fmt.Sprintf("\nUSM will upgrade GitLab automatically during %s–%s (%s) if safety checks pass. GitLab will restart.", s.Start, s.End, s.Timezone)
@@ -102,6 +106,15 @@ func (j *Job) discover(includeAdvisory, refresh bool) (packagePlan, error) {
 	if len(path) > 0 {
 		next = path[0]
 		p.Next = next.Full
+		s := j.config.Schedule
+		switch {
+		case next.Numbers[0] != current.Numbers[0]:
+			p.updateType, p.automatic = "major", s.AutoMajor
+		case next.Numbers[1] != current.Numbers[1]:
+			p.updateType, p.automatic = "minor", s.AutoMinor
+		default:
+			p.updateType, p.automatic = "patch", s.AutoPatch
+		}
 	}
 	if includeAdvisory {
 		advisory := gitlab.AssessAdvisory(context.Background(), current, next)
@@ -298,7 +311,7 @@ func (j *Job) statusText(s *state.State) string {
 			b.WriteString(plan.String())
 		}
 	}
-	if !s.RetryAt.IsZero() && !s.Stopped && j.config.Schedule.AutoPatch && !j.config.Schedule.Daily() {
+	if !s.RetryAt.IsZero() && !s.Stopped && j.config.Schedule.Automatic() && !j.config.Schedule.Daily() {
 		fmt.Fprintf(&b, "\nUpgrade retry: %s", s.RetryAt.In(j.config.Location).Format(time.RFC3339))
 	}
 	if s.LastRun.Result != "" {
@@ -378,7 +391,7 @@ func (j *Job) digest() error {
 	return nil
 }
 
-func (j *Job) Run(now bool, usmVersion string) int {
+func (j *Job) Run(now bool) int {
 	if now {
 		code, outcome := j.upgrade(nil, "host")
 		if outcome != "" {
@@ -403,7 +416,7 @@ func (j *Job) Run(now bool, usmVersion string) int {
 	window := start.Format(time.RFC3339) + "/" + end.Format(time.RFC3339)
 	windowDate := start.Format("2006-01-02")
 	inWindow := !current.Before(start) && current.Before(end)
-	canInstall := j.config.Schedule.AutoPatch && !j.state.Stopped && inWindow && j.state.LastInstallDate != windowDate
+	canInstall := j.config.Schedule.Automatic() && !j.state.Stopped && inWindow && j.state.LastInstallDate != windowDate
 	checkDue := inWindow && !strings.HasPrefix(j.state.LastWindowCheck, windowDate+"T")
 	installDue := canInstall && checkDue
 	if !j.config.Schedule.Daily() {
@@ -415,17 +428,11 @@ func (j *Job) Run(now bool, usmVersion string) int {
 	}
 	digestDue := j.digestDue(current)
 	cleanupDue := j.state.LastLogCleanup != day
-	clearNotice := j.noticeInstalled(usmVersion) && j.config.Alerts.Provider == "telegram"
-	if !checkDue && !installDue && !digestDue && !cleanupDue && !clearNotice {
+	if !checkDue && !installDue && !digestDue && !cleanupDue {
 		return 0
 	}
 	if err := j.openLog(); err != nil {
 		return j.local(err)
-	}
-	if checkDue || clearNotice {
-		if err := j.updateReleaseNotice(usmVersion, checkDue); err != nil {
-			j.logf("USM release notification: " + err.Error())
-		}
 	}
 	if cleanupDue {
 		j.pruneLogs()
@@ -468,6 +475,10 @@ func (j *Job) Run(now bool, usmVersion string) int {
 		return code
 	}
 	if len(p.path) == 0 {
+		return 0
+	}
+	if !p.automatic {
+		j.logf("Automatic " + p.updateType + " upgrades are off. Skipping " + p.Next)
 		return 0
 	}
 	next := p.path[0]

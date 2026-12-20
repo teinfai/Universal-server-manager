@@ -30,6 +30,8 @@ type Schedule struct {
 	End          string `yaml:"end" json:"end"`
 	CheckMinutes int    `yaml:"check_minutes" json:"check_minutes"`
 	AutoPatch    bool   `yaml:"auto_patch" json:"auto_patch"`
+	AutoMinor    bool   `yaml:"auto_minor" json:"auto_minor"`
+	AutoMajor    bool   `yaml:"auto_major" json:"auto_major"`
 }
 
 type Alerts struct {
@@ -145,6 +147,12 @@ func Load(path string) (*Config, error) {
 		c.Legacy = true
 		c.Alerts.Provider = "telegram"
 		c.Schedule.AutoPatch = true
+	}
+	if !present(&document, []string{"schedule", "auto_minor"}) {
+		c.Schedule.AutoMinor = c.Schedule.AutoPatch
+	}
+	if !present(&document, []string{"schedule", "auto_major"}) {
+		c.Schedule.AutoMajor = c.Schedule.AutoPatch
 	}
 	if c.Alerts.Provider == "" {
 		c.Alerts.Provider = "none"
