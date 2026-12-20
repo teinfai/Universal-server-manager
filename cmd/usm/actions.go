@@ -159,36 +159,24 @@ func runBot(path string, c *config.Config) error {
 		case "window":
 			text, err := j.Window()
 			return text, nil, err
-		case "upgrade", "retry":
-			var plan job.Plan
-			retry := command == "retry"
-			if retry {
-				if current.Alerts.Provider != "telegram" || current.Telegram != c.Telegram {
-					return "", nil, errors.New("Telegram settings changed. Restart the bot before retrying.")
-				}
-				plan, err = j.RetryPreview()
-			} else {
-				plan, err = j.Preview()
-				if err == nil && plan.PauseReason != "" {
-					return "GitLab upgrades are paused.\nRecorded reason: " + plan.PauseReason, nil, bot.ErrUpgradePaused
+		case "upgrade":
+			plan, err := j.Preview()
+			text := plan.String()
+			if plan.PauseReason != "" {
+				text += "\nUpgrades are paused after: " + plan.PauseReason
+				if plan.Next != "" {
+					text += "\nConfirm resumes upgrades and starts this upgrade."
 				}
 			}
 			if err != nil || plan.Next == "" {
-				return plan.String(), nil, err
+				return text, nil, err
 			}
-			text := plan.String() + "\nGitLab restarts during installation. Check active CI jobs before confirming."
-			if retry {
-				text += "\nRetry once clears the pause after a successful upgrade."
-			} else {
-				text += "\nUSM removes the recorded backup before creating a new one. If the new backup fails, installation stops and you may have no recovery copy."
-			}
+			text += "\nGitLab restarts during installation. Check active CI jobs before confirming."
+			text += "\nUSM removes the recorded backup before creating a new one. If the new backup fails, installation stops and you may have no recovery copy."
 			return text, func(_ context.Context, actor string) (string, error) {
 				latest, err := config.Load(path)
 				if err != nil {
 					return "", err
-				}
-				if retry && (latest.Alerts.Provider != "telegram" || latest.Telegram != current.Telegram || latest.SSH != current.SSH || latest.GitLab != current.GitLab || latest.StateDir != current.StateDir) {
-					return "", errors.New("USM settings changed. Open a new upgrade preview.")
 				}
 				upgrade := job.New(latest)
 				defer upgrade.Close()

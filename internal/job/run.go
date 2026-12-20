@@ -360,10 +360,10 @@ func (j *Job) stepUpdates(title, remaining string, details func(context.Context)
 	}
 }
 
-func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline time.Time, retry bool) int {
+func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline time.Time) int {
 	dir := j.config.GitLab.BackupDir
 	previous := j.state.LastBackup
-	replace := previous.Name != "" && !retry
+	replace := previous.Name != ""
 	spaceArgs := []string{dir}
 	if replace {
 		if previous.Package != pkg || !backupMatchesDir(previous, dir) {
@@ -374,10 +374,8 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 		}
 		spaceArgs = append(spaceArgs, previous.Name, filepath.Base(previous.EtcTar))
 	}
-	if !retry {
-		if err := j.checkSpace("backup-space", spaceArgs...); err != nil {
-			return j.skip(err.Error()+" No backup was removed.", nil)
-		}
+	if err := j.checkSpace("backup-space", spaceArgs...); err != nil {
+		return j.skip(err.Error()+" No backup was removed.", nil)
 	}
 	if !deadline.IsZero() && !j.now().Before(deadline) {
 		return j.skip("maintenance window closed during disk checks", nil)
@@ -397,15 +395,7 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 		return j.fail("Backup", err)
 	}
 	j.progress("Backup verified. Checking space to download and unpack the GitLab installer.")
-	if retry {
-		if _, err := j.remote.Privileged(context.Background(), "backup-remove", dir, previous.Name); err != nil {
-			return j.blockRetry(fmt.Errorf("cannot remove the previous recovery backup: %w", err))
-		}
-	}
 	if err := j.checkSpace("install-space", pkg, next.Full); err != nil {
-		if retry {
-			return j.blockRetry(err)
-		}
 		j.state.UpgradePhase = ""
 		return j.skip(err.Error(), nil)
 	}
@@ -441,10 +431,6 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 	j.state.UpgradePhase = ""
 	j.state.LastCheck = state.Check{}
 	j.state.RetryAt = time.Time{}
-	if retry {
-		j.state.Stopped = false
-		j.state.StopReason = ""
-	}
 	elapsed := time.Since(start).Round(time.Second)
 	message = fmt.Sprintf("GitLab %s is ready. Upgrade took %d min %d sec.", next.Full, elapsed/time.Minute, elapsed%time.Minute/time.Second)
 	return j.end("done", "installed "+next.Full, message)

@@ -37,11 +37,11 @@ If a temporary network or server error interrupts the GitLab upgrade path downlo
 
 The failure alert shows the reason, free disk space, available RAM, and CPU use on the GitLab server. If USM cannot read a number, it shows **unavailable**.
 
-1. In Telegram, tap **Upgrade** to see the saved reason.
-2. As a group admin, tap **Check again**. USM checks GitLab, the backup, and free space.
-3. If the checks pass, tap **Retry once** within five minutes. A successful update clears the pause. If space is too low, USM keeps the backup and stays paused.
+1. Tap **Upgrade** to see why upgrades paused and which GitLab version is next.
+2. Tap **Confirm** to resume upgrades and start this upgrade. Anyone in the chat can confirm.
+3. If a safety check fails before the upgrade starts, upgrades stay paused and USM shows the reason. Disk space checks run after upgrades resume.
 
-If Telegram asks you to review the host, or you use Discord, fix the cause on the server first. Then run `sudo -u usm usm resume` to allow upgrades again.
+On the host, you can still run `sudo -u usm usm resume` to clear the pause.
 
 ## More tasks
 
@@ -53,7 +53,7 @@ Use a trusted group or channel. Its members can start ordinary upgrades. Keep bo
 - **Telegram** — Create a bot with `@BotFather`, add it to a group, and give setup the token and negative group ID. Use polling. Open `/menu` or `/menu@your_bot_username`. Private chats support alerts only. [Telegram setup](https://core.telegram.org/bots/features)
 - **Discord** — Give setup the bot token and text channel ID. Allow the bot to view and send messages and members to use slash commands. Enable bot and application commands and leave the Interactions Endpoint URL blank. [Discord commands](https://discord.com/blog/slash-commands-are-here)
 
-Use `/status`, `/check`, `/window`, `/upgrade`, `/schedule`, or `/alerts`. The person who requests a change confirms it. Telegram accepts settings as text. Discord uses the settings field.
+Use `/status`, `/check`, `/window`, `/upgrade`, `/schedule`, or `/alerts`. Anyone in the chat can confirm a GitLab upgrade. Only the requester can confirm settings changes. Telegram accepts settings as text. Discord uses the settings field.
 
 Telegram reports every scheduled GitLab check and every host `usm check`, including failures and checks with no update. A group `/check` gets one direct reply. When an update is available, the report says whether USM will install it automatically or needs approval. The optional daily summary defaults to 09:00 local time. Turning it off leaves check reports enabled. Failed deliveries are logged.
 
@@ -91,7 +91,7 @@ Both the old 240-minute setting and 1440 select this daily schedule. A deferred 
 
 - A version check alone never removes a backup. Before a scheduled or manual upgrade, USM estimates disk use after replacement. It subtracts the space it can reclaim from the recorded backup and its settings, then adds one estimated new backup. If this would fill the disk or the check fails, USM keeps the old backup.
 - **USM checks again just before deleting the recorded backup and its settings folder.** It then creates the new backup. The actual size can differ from the estimate. If the new backup fails, USM pauses before installation and you may have no recovery copy. Separate GitLab archives stay in place.
-- After verifying the new backup, USM checks the actual space needed to download and unpack the installer. It keeps the new backup if the installer cannot fit. **Retry once** after a failed installation still checks for room to keep the recovery copy until a fresh backup passes verification.
+- After verifying the new backup, USM checks the actual space needed to download and unpack the installer. It keeps the new backup if the installer cannot fit.
 - Keep an independent backup, including any external database or object storage.
 - Starting with v0.18.0, USM creates only limited backups. It keeps repositories, databases, the local container registry and GitLab settings. It skips CI job logs, artifacts, uploads and packages. The old `/etc/usm/backup-mode` setting is ignored.
 - Save any skipped files you need elsewhere before the next GitLab upgrade. The replacement is limited even when the previous backup was full.

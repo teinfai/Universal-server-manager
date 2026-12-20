@@ -139,8 +139,17 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 	send := func(text string, rows [][]button) error {
 		return deliver(false, text, rows)
 	}
-	reviewUpdate := func(user int64, actor, tag string) {
-		b.telegramApproval(ctx, api, group, user, actor, "self-update", tag, "Confirm USM update", send)
+	reviewUpdate := func(actor, tag string) {
+		text, apply, err := b.action(ctx, "self-update", tag)
+		if err != nil {
+			b.reply(send, chatError(err), nil)
+			return
+		}
+		if apply == nil {
+			b.reply(send, text, nil)
+			return
+		}
+		b.offerConfirmation(text, "Confirm USM update", confirmation{actor: actor, apply: apply}, send)
 	}
 	if callback := update.Callback; callback != nil {
 		if callback.From.ID == 0 || callback.From.IsBot || !strings.HasPrefix(callback.Data, "usm:") {
@@ -157,7 +166,7 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 		if !b.start(func() {
 			if data, ok := strings.CutPrefix(callback.Data, "usm:edit:"); ok {
 				token, action, _ := strings.Cut(data, ":")
-				item, warning := b.takePending(actor, token, true)
+				item, warning := b.takePending(actor, token, "edit")
 				answer(warning)
 				if warning != "" {
 					return
@@ -175,16 +184,12 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 				return
 			}
 			answer("")
-			if callback.Data == "usm:recheck:upgrade" {
-				b.telegramApproval(ctx, api, group, callback.From.ID, actor, "retry", "", "Retry once", send)
-				return
-			}
 			if tag, ok := strings.CutPrefix(callback.Data, "usm:self-update:"); ok && release.Valid(tag) {
-				reviewUpdate(callback.From.ID, actor, tag)
+				reviewUpdate(actor, tag)
 				return
 			}
 			if callback.Data == "usm:menu:usm_update" {
-				reviewUpdate(callback.From.ID, actor, "")
+				reviewUpdate(actor, "")
 				return
 			}
 			b.button(ctx, actor, callback.Data, send, send)
@@ -216,53 +221,11 @@ func (b *controller) telegramUpdate(ctx context.Context, api notify.Telegram, gr
 	actor := "telegram:" + strconv.FormatInt(message.From.ID, 10)
 	if !b.start(func() {
 		if name == "usm_update" && strings.TrimSpace(argument) == "" {
-			reviewUpdate(message.From.ID, actor, "")
+			reviewUpdate(actor, "")
 			return
 		}
 		b.prepare(ctx, actor, name, argument, send)
 	}) {
 		b.reply(send, "USM is busy. Try again shortly.", nil)
 	}
-}
-
-func (b *controller) telegramApproval(ctx context.Context, api notify.Telegram, group, user int64, actor, command, argument, label string, send reply) {
-	authorize := func(ctx context.Context) error {
-		if command == "self-update" {
-			return nil
-		}
-		var admins []struct {
-			User   telegramUser `json:"user"`
-			Status string       `json:"status"`
-		}
-		lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if err := api.Call(lookup, "getChatAdministrators", map[string]int64{"chat_id": group}, &admins); err != nil {
-			return fmt.Errorf("Cannot verify Telegram group administrators. Try again later.")
-		}
-		for _, admin := range admins {
-			if admin.User.ID == user && !admin.User.IsBot && (admin.Status == "creator" || admin.Status == "administrator") {
-				return nil
-			}
-		}
-		return fmt.Errorf("Only a Telegram group administrator can approve this action.")
-	}
-	if err := authorize(ctx); err != nil {
-		b.reply(send, chatError(err), nil)
-		return
-	}
-	text, apply, err := b.action(ctx, command, argument)
-	if err != nil {
-		b.reply(send, chatError(err), nil)
-		return
-	}
-	if apply == nil {
-		b.reply(send, text, nil)
-		return
-	}
-	b.offerConfirmation(actor, text, label, func(ctx context.Context, actor string) (string, error) {
-		if err := authorize(ctx); err != nil {
-			return "", err
-		}
-		return apply(ctx, actor)
-	}, send)
 }

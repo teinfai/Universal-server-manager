@@ -22,8 +22,6 @@ type Confirm func(ctx context.Context, actor string) (string, error)
 
 type SaveSchedule func(actor string, before, after config.Schedule) error
 
-var ErrUpgradePaused = errors.New("GitLab upgrades are paused")
-
 type command struct {
 	name        string
 	label       string
@@ -44,6 +42,7 @@ type confirmation struct {
 	actor   string
 	expires time.Time
 	apply   Confirm
+	upgrade bool
 	draft   *scheduleDraft
 }
 
@@ -192,14 +191,6 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 		return
 	}
 	text, apply, err := b.action(ctx, name, argument)
-	if errors.Is(err, ErrUpgradePaused) {
-		if strings.HasPrefix(actor, "telegram:") {
-			b.reply(send, text, [][]button{{{"Check again", "usm:recheck:upgrade"}}})
-		} else {
-			b.reply(send, text+"\nReview the failure on the host before running usm resume.", nil)
-		}
-		return
-	}
 	if err != nil {
 		message := chatError(err)
 		if name == "check" {
@@ -220,11 +211,11 @@ func (b *controller) prepare(ctx context.Context, actor, name, argument string, 
 		b.reply(send, text, nil)
 		return
 	}
-	b.offerConfirmation(actor, text, "Confirm", apply, send)
+	b.offerConfirmation(text, "Confirm", confirmation{actor: actor, apply: apply, upgrade: name == "upgrade"}, send)
 }
 
-func (b *controller) offerConfirmation(actor, text, label string, apply Confirm, send reply) {
-	token, ok := b.savePending(confirmation{actor: actor, apply: apply})
+func (b *controller) offerConfirmation(text, label string, pending confirmation, send reply) {
+	token, ok := b.savePending(pending)
 	if !ok {
 		b.reply(send, "Too many confirmations are pending. Try again shortly.", nil)
 		return
@@ -251,7 +242,7 @@ func (b *controller) savePending(pending confirmation) (string, bool) {
 	return token, true
 }
 
-func (b *controller) takePending(actor, token string, schedule bool) (confirmation, string) {
+func (b *controller) takePending(actor, token, operation string) (confirmation, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	item, ok := b.pending[token]
@@ -259,8 +250,9 @@ func (b *controller) takePending(actor, token string, schedule bool) (confirmati
 		delete(b.pending, token)
 		return confirmation{}, "That request expired or was already used. Please open it again."
 	}
-	if item.actor != actor || (item.draft != nil) != schedule {
-		return confirmation{}, "Only the requester can use these buttons."
+	canConfirm := item.upgrade && operation == "confirm"
+	if (item.draft != nil) != (operation == "edit") || (item.actor != actor && !canConfirm) {
+		return confirmation{}, "Only the requester can use this button."
 	}
 	delete(b.pending, token)
 	return item, ""
@@ -290,7 +282,7 @@ func (b *controller) button(ctx context.Context, actor, id string, send, finish 
 	case "menu":
 		b.prepare(ctx, actor, value, "", send)
 	case "confirm", "cancel":
-		item, message := b.takePending(actor, value, false)
+		item, message := b.takePending(actor, value, operation)
 		if message != "" {
 			b.reply(send, message, nil)
 			return
