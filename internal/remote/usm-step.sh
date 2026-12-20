@@ -138,7 +138,15 @@ case "$command" in
                 /Could not get lock|Unable to acquire the dpkg frontend lock/ { reason="The package manager is locked." }
                 /Temporary failure resolving/ { reason="The server could not resolve a download host name." }
                 /unmet dependencies|held broken packages/ { reason="APT could not resolve package dependencies." }
-                END { if (reason) print "Reason: " reason }' || true
+                /timeout: run: \/opt\/gitlab\/service\/gitaly/ { reason="Gitaly did not restart in time during GitLab setup. GitLab troubleshooting says: check that all Gitaly processes are stopped, then rerun sudo gitlab-ctl reconfigure." }
+                /PG::[A-Za-z]+|[A-Za-z:]+Error: |ERROR: |FATAL: / {
+                    lastError=$0
+                    sub(/^[^ ]+ /, "", lastError)
+                }
+                END {
+                    if (reason) print "Reason: " reason
+                    else if (lastError) print "Reason: Last error in the log: " lastError
+                }' || true
         fi
     fi
     disk_space() {
@@ -365,7 +373,7 @@ case "$action" in
     ;;
   install)
     apt-mark unhold "$pkg" || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg=$ver"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg=$ver" 2>&1 | while IFS= read -r line || [[ -n $line ]]; do log "$line"; done
     apt-mark hold "$pkg"
     ;;
   restore)

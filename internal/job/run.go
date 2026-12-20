@@ -222,6 +222,11 @@ func (j *Job) serverReport(ctx context.Context, args ...string) string {
 }
 
 func (j *Job) problem(reason string, cause error) string {
+	reason, stats := j.problemDetails(reason, cause)
+	return "Reason: " + reason + "\nGitLab server at the time\n" + stats
+}
+
+func (j *Job) problemDetails(reason string, cause error) (string, string) {
 	var args []string
 	var step *remote.StepExit
 	if cause != nil {
@@ -243,7 +248,7 @@ func (j *Job) problem(reason string, cause error) string {
 		stats = rest
 	}
 	reason = notify.Clip(j.sender.Redact(strings.Join(strings.Fields(reason), " ")), 500)
-	return "Reason: " + reason + "\nGitLab server at the time\n" + stats
+	return reason, stats
 }
 
 func (j *Job) skip(reason string, err error) int {
@@ -284,7 +289,8 @@ func (j *Job) undo(action string, cause error) int {
 	if errors.As(cause, &local) {
 		return j.local(cause)
 	}
-	report := j.problem("", cause)
+	reason, stats := j.problemDetails("", cause)
+	report := "Reason: " + reason + "\nGitLab server at the time\n" + stats
 	backupTime, err := time.Parse(time.RFC3339, j.state.LastBackup.Time)
 	if err != nil {
 		return j.local(&localError{"state file", err})
@@ -315,11 +321,13 @@ func (j *Job) undo(action string, cause error) int {
 	message := "Went back to " + base + ". GitLab OK.\nUpdates stopped. When checked: usm resume"
 	detail := message
 	if restoreErr != nil {
-		j.logf(restoreErr.Error())
 		if errors.Is(restoreErr, errStepRunning) || errors.Is(restoreErr, errStepUnknown) {
+			j.logf(restoreErr.Error())
 			message = "Did not go back: the update may still be running.\nBackup " + backupHHMM + " is safe. Check by hand."
 		} else {
 			message = "Going back failed. GitLab may be down.\nBackup " + backupHHMM + " is safe. Check by hand."
+			restoreReason, _ := j.problemDetails("", restoreErr)
+			report = action + " error: " + reason + "\nGoing back error: " + restoreReason + "\nGitLab server at the time\n" + stats
 		}
 		detail = "restore: " + restoreErr.Error()
 	}
