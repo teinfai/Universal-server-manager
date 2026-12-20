@@ -78,7 +78,11 @@ USM announces the backup, installation and final checks during a GitLab upgrade.
 
 USM checks each required step on the [GitLab upgrade path](https://docs.gitlab.com/update/upgrade_paths/). A patch changes the last version number, a minor upgrade changes the middle number, and a major upgrade changes the first number. If the next step is off, USM reports it and waits for a manual upgrade or a settings change. USM installs at most one automatic step per maintenance window. GitLab restarts during installation.
 
-Daily checks use the start of the maintenance window in your chosen time zone. Both the old 240-minute setting and 1440 select this daily schedule. If USM is busy at the start, it can still check once before the window closes. A deferred upgrade waits for the next day's window. Manual checks and the optional 09:00 summary do not change this schedule. Other custom intervals keep their previous timing.
+Before backup and again before installation, automatic GitLab upgrades look for Git pushes logged over HTTP or SSH in the last 15 minutes. A push from a person or a bot delays the upgrade. Page views, API polling, clones and fetches do not. USM still defers if it cannot verify recent activity. This check does not tell whether CI jobs are running.
+
+Daily checks use the start of the maintenance window in your chosen time zone. Changing the start time allows one check at the new time, even if GitLab was checked earlier that day. Changing only the end time or upgrade switches does not trigger another check. If USM is busy at the start, it can still check once before the window closes.
+
+Both the old 240-minute setting and 1440 select this daily schedule. A deferred upgrade waits for the next window. Manual checks and the optional 09:00 summary do not change this schedule. Other custom intervals keep their previous timing.
 
 </details>
 

@@ -205,7 +205,7 @@ case "$command" in
     ;;
   gitlab-check) [[ $# == 0 ]]; exec gitlab-rake gitlab:check SANITIZE=true ;;
   activity) [[ $# == 0 ]]; exec /usr/local/sbin/usm-activity.sh ;;
-  activity-recent) [[ $# == 0 ]]; exec /usr/local/sbin/usm-activity.sh recent ;;
+  activity-recent|activity-pushes) [[ $# == 0 ]]; exec /usr/local/sbin/usm-activity.sh "${command#activity-}" ;;
   platform|os-prereq|os-reboot)
     [[ $# == 0 ]]; exec /usr/local/sbin/usm-os.sh "${command#os-}"
     ;;

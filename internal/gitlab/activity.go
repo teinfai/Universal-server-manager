@@ -27,6 +27,17 @@ func ScanRecentActivity(r *remote.Client, now time.Time) (Activity, error) {
 	return scanActivity(r, now, "activity-recent", 30*time.Second)
 }
 
+func CheckRecentPushes(r *remote.Client, now time.Time) error {
+	activity, err := scanActivity(r, now, "activity-pushes", 30*time.Second)
+	if err != nil {
+		return fmt.Errorf("could not check for recent Git pushes: %w", err)
+	}
+	if activity.Recent > 0 {
+		return errors.New("a Git push was logged in the last 15 minutes")
+	}
+	return nil
+}
+
 func scanActivity(r *remote.Client, now time.Time, action string, timeout time.Duration) (Activity, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

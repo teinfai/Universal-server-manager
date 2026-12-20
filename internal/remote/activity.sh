@@ -2,14 +2,20 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C TZ=UTC
 
-[[ $# == 0 || ( $# == 1 && $1 == recent ) ]] || exit 64
+[[ $# == 0 || ( $# == 1 && ( $1 == recent || $1 == pushes ) ) ]] || exit 64
 mode=${1:-history}
 now=$(date +%s)
 printf 'checked %s\n' "$now"
 
 read_log() {
     local file=$1
-    if [[ $file == *.gz ]]; then
+    if [[ $mode == pushes ]]; then
+        if [[ $file == *.gz ]]; then
+            gzip -cd -- "$file"
+        else
+            cat -- "$file"
+        fi | awk 'NR == 1 || /git-receive-pack/' || printf '\n!partial\n'
+    elif [[ $file == *.gz ]]; then
         local -a outcome
         gzip -cd -- "$file" 2>/dev/null | head -c 4194304 || outcome=("${PIPESTATUS[@]}")
         if [[ -n ${outcome[0]:-} ]]; then
@@ -32,7 +38,7 @@ read_source() {
         read_log "$file"
         count=1
     fi
-    if [[ $mode == recent ]]; then
+    if [[ $mode != history ]]; then
         age=(-mmin -20)
         max_files=3
     fi
@@ -74,12 +80,14 @@ summarize() {
             return stamp + (substr(suffix, 1, 1) == "+" ? -offset : offset)
         }
         function relevant(line, path) {
+            if (mode == "pushes" && source == "ssh") return line ~ /"command"[[:space:]]*:[[:space:]]*"git-receive-pack"/
             if (source == "ssh") return line ~ /"command"[[:space:]]*:[[:space:]]*"git-(upload-pack|receive-pack|upload-archive)"/
             if (!match(line, /"path"[[:space:]]*:[[:space:]]*"\/[^"]*"/)) return 0
             path = substr(line, RSTART, RLENGTH)
             sub(/^[^:]+:[[:space:]]*"/, "", path)
             sub(/"$/, "", path)
             sub(/\?.*/, "", path)
+            if (mode == "pushes") return line ~ /"method"[[:space:]]*:[[:space:]]*"POST"/ && path ~ /\/git-receive-pack\/?$/
             return path !~ /^\/-\/(health|readiness|liveness|metrics)(\/|$)/ && path !~ /^\/(health|metrics)(\/|$)/ && path !~ /^\/api\/v[0-9]+\/(internal(\/|$)|jobs\/request(\/|$))/
         }
         function check_tail() {
@@ -122,5 +130,7 @@ summarize() {
 }
 
 summarize web /var/log/gitlab/gitlab-rails production_json.log
-summarize api /var/log/gitlab/gitlab-rails api_json.log
+if [[ $mode != pushes ]]; then
+    summarize api /var/log/gitlab/gitlab-rails api_json.log
+fi
 summarize ssh /var/log/gitlab/gitlab-shell gitlab-shell.log

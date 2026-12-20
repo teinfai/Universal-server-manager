@@ -402,9 +402,9 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 		return j.skip(err.Error(), nil)
 	}
 	if !deadline.IsZero() {
-		if conflict := j.activityConflict(); conflict != "" {
+		if err := gitlab.CheckRecentPushes(j.remote, j.now()); err != nil {
 			j.state.UpgradePhase = ""
-			return j.skip(conflict+" after backup", nil)
+			return j.skip("Backup verified. Installation deferred because "+err.Error()+".", nil)
 		}
 		if !j.now().Before(deadline) {
 			j.state.UpgradePhase = ""

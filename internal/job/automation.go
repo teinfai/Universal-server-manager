@@ -413,11 +413,12 @@ func (j *Job) Run(now bool) int {
 	current := j.now()
 	start, end := j.maintenanceWindow(current)
 	day := current.Format("2006-01-02")
-	window := start.Format(time.RFC3339) + "/" + end.Format(time.RFC3339)
+	windowStart := start.Format(time.RFC3339)
+	window := windowStart + "/" + end.Format(time.RFC3339)
 	windowDate := start.Format("2006-01-02")
 	inWindow := !current.Before(start) && current.Before(end)
 	canInstall := j.config.Schedule.Automatic() && !j.state.Stopped && inWindow && j.state.LastInstallDate != windowDate
-	checkDue := inWindow && !strings.HasPrefix(j.state.LastWindowCheck, windowDate+"T")
+	checkDue := inWindow && !strings.HasPrefix(j.state.LastWindowCheck, windowStart+"/")
 	installDue := canInstall && checkDue
 	if !j.config.Schedule.Daily() {
 		checkDue = j.state.LastCheck.Time.IsZero() ||
@@ -485,8 +486,10 @@ func (j *Job) Run(now bool) int {
 	if err := j.preflight(); err != nil {
 		return j.deferUpgrade("GitLab preflight did not pass", start, end, "GitLab upgrade deferred.\n"+j.problem("", err))
 	}
-	conflict := j.activityConflict()
-	if conflict == "" && !j.now().Before(end) {
+	conflict := ""
+	if err := gitlab.CheckRecentPushes(j.remote, j.now()); err != nil {
+		conflict = err.Error()
+	} else if !j.now().Before(end) {
 		conflict = "maintenance window closed during preflight"
 	}
 	if conflict != "" {
