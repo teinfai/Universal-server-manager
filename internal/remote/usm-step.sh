@@ -372,11 +372,13 @@ case "$action" in
     (set -C; printf 'limited\n' > "$dir/$name-etc/.usm-backup-mode")
     ;;
   install)
+    umask 022
     apt-mark unhold "$pkg" || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg=$ver" 2>&1 | while IFS= read -r line || [[ -n $line ]]; do log "$line"; done
     apt-mark hold "$pkg"
     ;;
   restore)
+    umask 022
     check_staging
     backup_ready "$dir/$name" "$etc_tar"
     apt-cache madison "$pkg" | awk -F '|' -v wanted="$ver" '{ gsub(/[[:space:]]/, "", $2); if ($2 == wanted) found=1 } END { exit !found }'
