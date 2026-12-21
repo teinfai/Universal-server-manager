@@ -480,7 +480,7 @@ func (j *Job) Run(now bool) int {
 		return 0
 	}
 	next := p.path[0]
-	if err := j.preflight(); err != nil {
+	if err := j.upgradePreflight(); err != nil {
 		return j.deferUpgrade("GitLab preflight did not pass", start, end, "GitLab upgrade deferred.\n"+j.problem("", err))
 	}
 	conflict := ""
@@ -545,6 +545,13 @@ func (j *Job) preflight() error {
 	return nil
 }
 
+func (j *Job) upgradePreflight() error {
+	if err := j.preflight(); err != nil {
+		return err
+	}
+	return gitlab.DatabaseMigrations(j.remote)
+}
+
 func (j *Job) Upgrade(plan Plan, actor string) (int, string) {
 	for _, version := range []string{plan.Installed, plan.Next} {
 		if _, err := gitlab.ParseVersion(version); err != nil {
@@ -593,7 +600,7 @@ func (j *Job) upgrade(approved *Plan, actor string) (int, string) {
 	if len(p.path) == 0 {
 		return 0, "No newer package on the GitLab upgrade path."
 	}
-	if err := j.preflight(); err != nil {
+	if err := j.upgradePreflight(); err != nil {
 		code := j.skip("GitLab preflight did not pass", err)
 		return code, j.outcome
 	}

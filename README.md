@@ -35,6 +35,8 @@ If a temporary network or server error interrupts the GitLab upgrade path downlo
 
 ## If GitLab upgrades are paused
 
+USM checks for missing database migrations before replacing the backup, after installation and after a restore. If the check fails after installation, USM pauses upgrades and keeps the backup without rolling back. On the GitLab host, run `sudo gitlab-rake db:migrate:status` and follow [GitLab's recovery steps](https://docs.gitlab.com/administration/raketasks/maintenance/#run-incomplete-database-migrations) for any rows marked `down`. Background migrations can continue after installation and must finish before the next upgrade.
+
 The failure alert shows the reason, free disk space, available RAM, and CPU use on the GitLab server. If USM cannot read a number, it shows **unavailable**.
 
 1. Tap **Upgrade** to see why upgrades paused and which GitLab version is next.

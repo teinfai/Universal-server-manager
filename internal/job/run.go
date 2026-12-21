@@ -312,6 +312,10 @@ func (j *Job) undo(action string, cause error) int {
 	if action == "Install" {
 		_, version, err := gitlab.Package(j.remote)
 		if err == nil && version.Full == j.state.LastBackup.Version && j.health() == nil {
+			if err := gitlab.DatabaseMigrations(j.remote); err != nil {
+				message := "Install failed. The original package is still installed, but the database check failed. Upgrades paused. Backup kept."
+				return j.end("failed", err.Error(), message+"\nDatabase check: "+err.Error()+"\n"+report)
+			}
 			message := installUnchanged(base)
 			return j.end("failed", message, message+"\n"+report)
 		}
@@ -424,7 +428,15 @@ func (j *Job) install(pkg string, current, next gitlab.Version, window, deadline
 	if err := gitlab.Installed(j.remote, pkg, next); err != nil {
 		return j.undo("Install", err)
 	}
-	j.progress("Step 3 of 3 · GitLab " + next.Full + " installed\nChecking that services are running and GitLab can accept requests.")
+	j.progress("Step 3 of 3 · GitLab " + next.Full + " installed\nChecking database migrations, services and readiness.")
+	if err := gitlab.DatabaseMigrations(j.remote); err != nil {
+		j.state.UpgradePhase = ""
+		j.state.LastCheck = state.Check{}
+		j.state.Stopped = true
+		j.state.StopReason = "GitLab database check failed"
+		message := "GitLab " + next.Full + " was installed, but the database check failed. Upgrades paused. Backup kept. No rollback was attempted."
+		return j.end("failed", err.Error(), message+"\n"+j.problem("", err))
+	}
 	if err := j.checkUpgrade(); err != nil {
 		return j.undo("Check", err)
 	}
@@ -588,7 +600,7 @@ func (j *Job) restoreBackup() (gitlab.Version, error) {
 	if err := j.health(); err != nil {
 		return version, err
 	}
-	return version, nil
+	return version, gitlab.DatabaseMigrations(j.remote)
 }
 
 func (j *Job) Restore(yes bool) int {

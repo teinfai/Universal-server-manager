@@ -123,6 +123,26 @@ case "$command" in
   check) [[ $# == 0 && -x /usr/local/sbin/usm-activity.sh && -r /etc/usm-backup-dir ]]; exit ;;
   services) [[ $# == 0 ]]; exec gitlab-ctl status ;;
   migrations) [[ $# == 0 ]]; exec gitlab-psql -t -A -c 'SELECT count(*) FROM batched_background_migrations WHERE status NOT IN (3, 6);' ;;
+  migration-status)
+    [[ $# == 0 ]] || exit 64
+    gitlab-rake db:migrate:status | awk '
+        !NF || /^-+$/ || ($1 == "Status" && $2 == "Migration" && $3 == "ID") { next }
+        $1 == "database:" {
+            if (database && !rows) invalid = 1
+            database = 1
+            rows = 0
+            next
+        }
+        ($1 == "up" || $1 == "down") && $2 ~ /^[0-9]+$/ {
+            rows++
+            if ($1 == "down") pending++
+            next
+        }
+        { invalid = 1 }
+        END { if (invalid || !rows) exit 65; print pending + 0 }
+    '
+    exit
+    ;;
   apt-refresh) [[ $# == 0 ]]; exec apt-get update -qq ;;
   failure-report)
     [[ $# -le 1 ]] || exit 64

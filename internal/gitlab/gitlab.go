@@ -236,16 +236,35 @@ func Services(r *remote.Client) error {
 	return nil
 }
 
-func Background(r *remote.Client) error {
-	output, err := r.Privileged(context.Background(), "migrations")
+func migrationCount(r *remote.Client, action string) (string, error) {
+	output, err := r.Privileged(context.Background(), action)
 	if err != nil {
-		return err
+		return "", err
 	}
 	output = strings.TrimSpace(output)
 	if err := config.Validate("digits", output); err != nil {
+		return "", errors.New("invalid migration count")
+	}
+	return output, nil
+}
+
+func DatabaseMigrations(r *remote.Client) error {
+	count, err := migrationCount(r, "migration-status")
+	if err != nil {
+		return fmt.Errorf("could not verify GitLab database migrations: %w", err)
+	}
+	if count != "0" {
+		return fmt.Errorf("pending GitLab database migrations: %s. Check sudo gitlab-rake db:migrate:status on the GitLab host", count)
+	}
+	return nil
+}
+
+func Background(r *remote.Client) error {
+	count, err := migrationCount(r, "migrations")
+	if err != nil {
 		return err
 	}
-	if output != "0" {
+	if count != "0" {
 		return errors.New("unfinished background migrations")
 	}
 	return nil
